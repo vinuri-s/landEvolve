@@ -1,8 +1,9 @@
-from PyQt6.QtWidgets import QDialog, QVBoxLayout
-from PyQt6.QtCore import pyqtSignal
+from PyQt6.QtWidgets import (
+    QDialog, QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+)
+from PyQt6.QtCore import Qt, pyqtSignal
 from app.controllers.component_controller import ComponentController
 from app.ui.widgets.dynamic_form import DynamicFormWidget
-from app.ui.views.ui_generated.componentDlg import Ui_AddComponents
 from app.core.constants import AddComponentDlgConsts
 
 class AddComponentDlg(QDialog):
@@ -15,8 +16,7 @@ class AddComponentDlg(QDialog):
 
     def __init__(self, component, initial_params=None):
         super().__init__()
-        self.ui = Ui_AddComponents()
-        self.ui.setupUi(self)
+        self._build_ui()
         self.controller = ComponentController()
 
         self.selected_component = component
@@ -27,17 +27,44 @@ class AddComponentDlg(QDialog):
         is_edit = initial_params is not None
         if is_edit:
             self.setWindowTitle(f"Edit {display_name}")
-            self.ui.addBtn.setText(AddComponentDlgConsts.BTN_UPDATE)
+            self.add_btn.setText(AddComponentDlgConsts.BTN_UPDATE)
         else:
             self.setWindowTitle(display_name)
 
-        self.ui.descriptionLabel.setText(component.description or AddComponentDlgConsts.LBL_NO_DESCRIPTION)
+        self.description_label.setText(component.description or AddComponentDlgConsts.LBL_NO_DESCRIPTION)
         self.load_component_data(component, initial_params)
         self.setup_connections()
 
+    def _build_ui(self):
+        """Description at the top, the parameter form in the middle (filled
+        in by load_component_data), and Add/Cancel at the bottom right."""
+        self.resize(520, 480)
+        self.setMinimumSize(480, 420)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        self.description_label = QLabel()
+        self.description_label.setWordWrap(True)
+        self.description_label.setAlignment(Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self.description_label)
+
+        params_group = QGroupBox("Parameter Values")
+        self.params_layout = QVBoxLayout(params_group)
+        layout.addWidget(params_group, 1)
+
+        button_layout = QHBoxLayout()
+        button_layout.addStretch()
+        self.add_btn = QPushButton("Add")
+        self.cancel_btn = QPushButton("Cancel")
+        button_layout.addWidget(self.add_btn)
+        button_layout.addWidget(self.cancel_btn)
+        layout.addLayout(button_layout)
+
     def setup_connections(self):
-        self.ui.addBtn.clicked.connect(self.add_component)
-        self.ui.cancelBtn.clicked.connect(self.reject)
+        self.add_btn.clicked.connect(self.add_component)
+        self.cancel_btn.clicked.connect(self.reject)
         # `finished` fires on accept/reject/close alike (unlike closeEvent,
         # which accept()/reject() don't trigger), so this is the one place
         # that reliably runs to release the DB session(s) this dialog opened
@@ -60,12 +87,11 @@ class AddComponentDlg(QDialog):
         self.accept()
 
     def load_component_data(self, selected_component, params=None):
-        layout = self.ui.dynamic_frame.layout()
-        if layout is not None:
-            while layout.count():
-                child = layout.takeAt(0)
-                if child.widget():
-                    child.widget().deleteLater()
+        # Clear any form shown earlier so this can safely be called again.
+        while self.params_layout.count():
+            child = self.params_layout.takeAt(0)
+            if child.widget():
+                child.widget().deleteLater()
 
         if selected_component.name == "VegetationComponent":
             self._render_vegetation_form(params)
@@ -77,31 +103,19 @@ class AddComponentDlg(QDialog):
 
     def _render_lithology_form(self, params=None):
         from app.ui.widgets.lithology_config_widget import LithologyConfigWidget
-        self.dynamic_form = LithologyConfigWidget(parent=self)
-        if params:
-            self.dynamic_form.set_form_data(params)
-        layout = self.ui.dynamic_frame.layout()
-        if layout is None:
-            layout = QVBoxLayout(self.ui.dynamic_frame)
-        layout.addWidget(self.dynamic_form)
+        self._show_form(LithologyConfigWidget(parent=self), params)
 
     def _render_vegetation_form(self, params=None):
         from app.ui.widgets.vegetation_config_widget import VegetationConfigWidget
-        self.dynamic_form = VegetationConfigWidget(parent=self)
-        if params:
-            self.dynamic_form.set_form_data(params)
-
-        layout = self.ui.dynamic_frame.layout()
-        if layout is None:
-            layout = QVBoxLayout(self.ui.dynamic_frame)
-        layout.addWidget(self.dynamic_form)
+        self._show_form(VegetationConfigWidget(parent=self), params)
 
     def render_dynamic_form(self, config, params=None):
-        self.dynamic_form = DynamicFormWidget(config, parent=self)
-        if params:
-             self.dynamic_form.set_form_data(params)
+        self._show_form(DynamicFormWidget(config, parent=self), params)
 
-        layout = self.ui.dynamic_frame.layout()
-        if layout is None:
-            layout = QVBoxLayout(self.ui.dynamic_frame)
-        layout.addWidget(self.dynamic_form)
+    def _show_form(self, form, params=None):
+        """Puts `form` in the Parameter Values box, pre-filled with `params`
+        when editing an existing component."""
+        self.dynamic_form = form
+        if params:
+            form.set_form_data(params)
+        self.params_layout.addWidget(form)

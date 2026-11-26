@@ -1,6 +1,29 @@
 from PyQt6.QtGui import QColor, QPalette
 from PyQt6.QtWidgets import QApplication
 
+
+def primary_button_style(font_size_px: int, padding: str) -> str:
+    """Stylesheet for the app's main call-to-action buttons (the dark green
+    "Start Simulation" and "Run Simulation" buttons). Only the text size and
+    padding differ between screens; the colours are shared."""
+    return f"""
+        QPushButton {{
+            font-size: {font_size_px}px;
+            font-weight: bold;
+            padding: {padding};
+            background-color: #006400;
+            color: white;
+            border-radius: 5px;
+        }}
+        QPushButton:hover {{
+            background-color: #008000;
+        }}
+        QPushButton:pressed {{
+            background-color: #004d00;
+        }}
+    """
+
+
 class ThemeManager:
     LIGHT = "light"
     DARK = "dark"

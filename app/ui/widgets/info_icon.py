@@ -1,5 +1,5 @@
 from PyQt6 import QtCore
-from PyQt6.QtWidgets import QLabel
+from PyQt6.QtWidgets import QHBoxLayout, QLabel, QWidget
 
 
 def make_info_icon(tooltip_text: str) -> QLabel:
@@ -12,3 +12,15 @@ def make_info_icon(tooltip_text: str) -> QLabel:
     icon.setStyleSheet("color: #8a8a8a; font-size: 12px;")
     icon.setFixedWidth(14)
     return icon
+
+
+def make_label_with_info(text: str, tooltip_text: str) -> QWidget:
+    """A form-row label followed by an info icon, wrapped in one widget so it
+    can be passed straight to QFormLayout.addRow()."""
+    container = QWidget()
+    layout = QHBoxLayout(container)
+    layout.setContentsMargins(0, 0, 0, 0)
+    layout.setSpacing(4)
+    layout.addWidget(QLabel(text))
+    layout.addWidget(make_info_icon(tooltip_text))
+    return container

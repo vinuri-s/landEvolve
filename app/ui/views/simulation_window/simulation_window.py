@@ -1,17 +1,34 @@
-from PyQt6.QtWidgets import QMainWindow, QMessageBox, QDialog
+from PyQt6.QtCore import Qt
+from PyQt6.QtWebEngineWidgets import QWebEngineView
+from PyQt6.QtWidgets import (
+    QCheckBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget,
+    QVBoxLayout, QWidget,
+)
 from app.controllers.simulation_controller import SimulationController
 from app.controllers.component_controller import ComponentController
 from app.ui.views.dialogs.add_component import AddComponentDlg
 from app.ui.views.dialogs.component_picker import ComponentTypePickerDialog
-from app.ui.views.ui_generated.simulation import Ui_SimulationSetup
 from app.ui.views.simulation_results import SimulationResultsWindow
 from app.core.logging import log_action
 from app.ui.views.simulation_window.map_view import MapViewWidget
+from app.ui.themes import primary_button_style
 from app.ui.widgets.component_table import ComponentTableManager
+from app.ui.widgets.file_browse_field import FileBrowseField
+from app.ui.widgets.info_icon import make_info_icon, make_label_with_info
 from app.ui.window_manager import WindowManager
 from app.ui.validators.simulation_validator import SimulationValidator
 from app.core.constants import SimulationDefaults, ComponentDataKeys
 from app.core.config import Config
+
+
+def _new_form_layout(parent):
+    """A form with right-aligned labels whose fields fill the available width."""
+    form = QFormLayout(parent)
+    form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+    form.setLabelAlignment(Qt.AlignmentFlag.AlignRight)
+    return form
+
 
 class SimulationWindow(QMainWindow):
     """
@@ -24,18 +41,16 @@ class SimulationWindow(QMainWindow):
 
     def __init__(self):
         super().__init__()
-
-        self.ui = Ui_SimulationSetup()
-        self.ui.setupUi(self)
+        self._build_ui()
 
         self.controller = SimulationController()
         self.component_controller = ComponentController()
         # Absolute path to the GeoTIFF DEM the user browsed for (None until chosen).
         self.input_tiff_path = None
 
-        self.map_widget = MapViewWidget(self.ui.webView)
+        self.map_widget = MapViewWidget(self.web_view)
         self.table_manager = ComponentTableManager(
-            self.ui.compTableWidget,
+            self.component_table,
             on_edit_requested=self.edit_component_at_index,
             on_change=self._update_add_button_state,
         )
@@ -45,23 +60,228 @@ class SimulationWindow(QMainWindow):
 
         WindowManager.load_window_state(self)
 
+    # ------------------------------------------------------------------
+    # Building the window
+    # ------------------------------------------------------------------
+
+    def _build_ui(self):
+        """Setup steps on the left, the map preview on the right, with a
+        draggable divider between them."""
+        self.setWindowTitle("Simulation Setup")
+        self.setMinimumSize(800, 600)
+
+        central = QWidget(self)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(12)
+
+        splitter = QSplitter(Qt.Orientation.Horizontal)
+        splitter.addWidget(self._build_setup_panel())
+        splitter.addWidget(self._build_map_panel())
+        splitter.setSizes([300, 500])
+        layout.addWidget(splitter, 1)
+
+        self.setCentralWidget(central)
+
+    def _build_setup_panel(self):
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(12)
+
+        layout.addWidget(self._build_input_group())
+        # The processes table absorbs any extra height.
+        layout.addWidget(self._build_processes_group(), 1)
+        layout.addWidget(self._build_output_group())
+
+        self.run_simulation_btn = QPushButton("Run Simulation")
+        self.run_simulation_btn.setMinimumHeight(40)
+        self.run_simulation_btn.setStyleSheet(primary_button_style(14, "10px 20px"))
+        layout.addWidget(self.run_simulation_btn)
+
+        return panel
+
+    def _build_input_group(self):
+        """Input DEM, run length, and optional feature tracking."""
+        group = QGroupBox("Input Setup")
+        self.input_form = _new_form_layout(group)
+
+        # Input DEM: browsed from the user's own filesystem.
+        self.input_dem_field = FileBrowseField("Select a GeoTIFF DEM (.tif)")
+        self.input_form.addRow(
+            make_label_with_info(
+                "Input DEM:",
+                "Browse for a GeoTIFF (.tif) elevation model of the area you want to "
+                "simulate. This is the starting terrain the simulation will evolve."
+            ),
+            self.input_dem_field,
+        )
+
+        self.period_edit = QLineEdit()
+        self.input_form.addRow(
+            make_label_with_info(
+                "Total Duration:",
+                "How long the simulation should run, in years. This is the total "
+                "simulated time span, from start to finish."
+            ),
+            self.period_edit,
+        )
+
+        self.time_step_edit = QLineEdit()
+        self.input_form.addRow(
+            make_label_with_info(
+                "Time Step:",
+                "The size of each simulation step, in years. Smaller steps are more "
+                "accurate but take longer to compute."
+            ),
+            self.time_step_edit,
+        )
+
+        # The checkbox gets its own full-width row, followed by an info icon.
+        self.track_feature_checkbox = QCheckBox("Track Interested Landscape Feature")
+        track_row = QWidget()
+        track_layout = QHBoxLayout(track_row)
+        track_layout.setContentsMargins(0, 0, 0, 0)
+        track_layout.setSpacing(4)
+        track_layout.addWidget(self.track_feature_checkbox)
+        track_layout.addWidget(make_info_icon(
+            "Enable to monitor a specific feature (e.g. a river, ridge, or "
+            "structure) and see when it's first affected by landscape change."
+        ))
+        track_layout.addStretch()
+        self.input_form.addRow(track_row)
+
+        # The next two rows are only shown while feature tracking is ticked
+        # (see _toggle_feature_tracking).
+        self.feature_shapefile_field = FileBrowseField("Upload shapefile (.shp)")
+        self.input_form.addRow(QLabel("Feature Shapefile:"), self.feature_shapefile_field)
+
+        # Change (in metres) at which the tracked feature counts as "first affected".
+        self.first_effect_threshold_edit = QLineEdit()
+        self.first_effect_threshold_edit.setText("0.01")
+        self.first_effect_threshold_edit.setPlaceholderText("e.g. 0.01")
+        self.first_effect_threshold_edit.setToolTip(
+            "Change (in metres) the tracked feature must reach for the app to report\n"
+            "its 'first effect' time. Tectonic uplift is excluded from this measure."
+        )
+        self.input_form.addRow(
+            QLabel("First-Effect Threshold (m):"), self.first_effect_threshold_edit
+        )
+
+        return group
+
+    def _build_processes_group(self):
+        """The table of earth surface processes, with an add button above it."""
+        # No native title -- the heading below sits inline with the info icon,
+        # which a QGroupBox's built-in title bar can't host.
+        group = QGroupBox()
+        layout = QVBoxLayout(group)
+
+        header_layout = QHBoxLayout()
+        header_layout.setSpacing(4)
+        title = QLabel("Select earth surface processes you want to simulate")
+        title.setStyleSheet("font-weight: 600; font-size: 13px;")
+        header_layout.addWidget(title)
+        header_layout.addWidget(make_info_icon(
+            "Add the geomorphic processes (e.g. erosion, diffusion) that should "
+            "drive this simulation. At least one process is required."
+        ))
+        header_layout.addStretch()
+        layout.addLayout(header_layout)
+
+        # A small labelled "+" button above the table, right-aligned, instead
+        # of a full-width button -- the standard "add a row" pattern, with
+        # text so its purpose isn't left to guesswork.
+        add_btn_layout = QHBoxLayout()
+        add_btn_layout.addStretch()
+        self.add_component_btn = QPushButton("+ Add Process")
+        self.add_component_btn.setStyleSheet("QPushButton { font-weight: 600; padding: 4px 10px; }")
+        add_btn_layout.addWidget(self.add_component_btn)
+        layout.addLayout(add_btn_layout)
+
+        self.component_table = QTableWidget()
+        self.component_table.setColumnCount(3)
+        self.component_table.setHorizontalHeaderLabels(["Process", "Description", "Actions"])
+        header = self.component_table.horizontalHeader()
+        # Process needs room for its name plus the occasional "Required"
+        # badge; Description absorbs whatever space is left.
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Interactive)
+        self.component_table.setColumnWidth(0, 215)
+        self.component_table.setColumnWidth(2, 130)
+        layout.addWidget(self.component_table, 1)
+
+        return group
+
+    def _build_output_group(self):
+        """Where results are saved. Kept separate from the inputs above
+        because it's about where results land, not the simulation itself."""
+        group = QGroupBox("Output")
+        form = _new_form_layout(group)
+
+        # Pre-filled in load_initial_data with the last folder the user picked
+        # (or the app's default outputs folder); Browse changes it.
+        self.output_folder_field = FileBrowseField("Select a folder to store simulation outputs")
+        form.addRow(
+            make_label_with_info(
+                "Output Folder:",
+                "Choose where this simulation's results (maps, logs, data) will be "
+                "saved. Defaults to the last folder you used."
+            ),
+            self.output_folder_field,
+        )
+
+        return group
+
+    def _build_map_panel(self):
+        """Map preview of the chosen DEM, plus a summary line about it."""
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+
+        group = QGroupBox("Location Preview")
+        layout.addWidget(group)
+        group_layout = QVBoxLayout(group)
+
+        # Stretch factor 1 so the map absorbs all extra vertical space; the
+        # toggle and DEM info line then hug directly beneath it.
+        self.web_view = QWebEngineView()
+        group_layout.addWidget(self.web_view, 1)
+
+        self.show_dem_boundary_checkbox = QCheckBox("Show DEM Boundary (Yellow)")
+        group_layout.addWidget(self.show_dem_boundary_checkbox, 0)
+
+        self.dem_info_label = QLabel()
+        self.dem_info_label.setWordWrap(True)
+        self.dem_info_label.setTextFormat(Qt.TextFormat.RichText)
+        self.dem_info_label.setStyleSheet("color: #d8d8d8; font-size: 11px; padding: 1px 2px;")
+        self.dem_info_label.hide()
+        group_layout.addWidget(self.dem_info_label, 0)
+
+        return panel
+
+    # ------------------------------------------------------------------
+    # Behaviour
+    # ------------------------------------------------------------------
+
     def closeEvent(self, event):
         WindowManager.save_window_state(self)
         self.component_controller.close()
         super().closeEvent(event)
 
     def setup_connections(self):
-        self.ui.addComponentBtn.clicked.connect(self.add_component)
-        self.ui.inputDemBtn.clicked.connect(self._on_browse_input_dem)
-        self.ui.outputFolderBtn.clicked.connect(self._on_browse_output_folder)
-        self.ui.viewSimulationBtn.clicked.connect(self.on_view_simulation_clicked)
-        self.ui.showDemBoundaryToggle.toggled.connect(self._on_toggle_dem_boundary)
-        self.ui.webView.loadFinished.connect(self._on_map_load_finished)
-            
-        self.ui.trackFeatureCheckBox.toggled.connect(self._toggle_feature_tracking)
-        self.ui.featureShapefileBtn.clicked.connect(self._on_browse_feature_shapefile)
-        
-    def on_view_simulation_clicked(self):
+        self.add_component_btn.clicked.connect(self.add_component)
+        self.input_dem_field.browse_requested.connect(self._on_browse_input_dem)
+        self.output_folder_field.browse_requested.connect(self._on_browse_output_folder)
+        self.run_simulation_btn.clicked.connect(self.on_run_simulation_clicked)
+        self.show_dem_boundary_checkbox.toggled.connect(self._on_toggle_dem_boundary)
+        self.web_view.loadFinished.connect(self._on_map_load_finished)
+
+        self.track_feature_checkbox.toggled.connect(self._toggle_feature_tracking)
+        self.feature_shapefile_field.browse_requested.connect(self._on_browse_feature_shapefile)
+
+    def on_run_simulation_clicked(self):
         if not self.table_manager.get_components():
             QMessageBox.warning(self, "No Processes Selected", "Please add at least one earth surface process before running the simulation.")
             return
@@ -80,11 +300,11 @@ class SimulationWindow(QMainWindow):
     def _on_map_load_finished(self, ok):
         """Re-applies overlays once the asynchronous MapLibre HTML has fully initialized."""
         if ok:
-            if self.input_tiff_path and self.ui.showDemBoundaryToggle.isChecked():
+            if self.input_tiff_path and self.show_dem_boundary_checkbox.isChecked():
                 self._on_toggle_dem_boundary(True)
 
-            file_path = self.ui.featureShapefileLineEdit.text()
-            if self.ui.trackFeatureCheckBox.isChecked() and file_path:
+            file_path = self.feature_shapefile_field.path()
+            if self.track_feature_checkbox.isChecked() and file_path:
                 try:
                     results = self.controller.load_shapefiles_as_geojson([file_path])
                     if results and len(results) > 0:
@@ -94,20 +314,20 @@ class SimulationWindow(QMainWindow):
                     pass
 
     def load_initial_data(self):
-        self.ui.simulationPeriodLineEdit.setText(str(SimulationDefaults.PERIOD))
-        self.ui.timeStepLineEdit.setText(str(SimulationDefaults.TIME_STEP))
+        self.period_edit.setText(str(SimulationDefaults.PERIOD))
+        self.time_step_edit.setText(str(SimulationDefaults.TIME_STEP))
 
         # Pre-fill with the last folder the user chose, else the app's own
         # default outputs location -- always a valid starting point, but
         # Browse lets them redirect this run's (and future runs') outputs
         # anywhere they like.
         default_output_dir = WindowManager.load_last_output_dir() or str(Config.OUTPUTS_DIR)
-        self.ui.outputFolderLineEdit.setText(default_output_dir)
+        self.output_folder_field.set_path(default_output_dir)
 
         # Hide the feature shapefile uploader initially
         self._toggle_feature_tracking(False)
 
-        self.ui.showDemBoundaryToggle.setChecked(False)
+        self.show_dem_boundary_checkbox.setChecked(False)
         self.map_widget.show_placeholder(
             "No DEM selected yet",
             "Browse for a GeoTIFF (.tif) above and its location will preview here."
@@ -135,11 +355,11 @@ class SimulationWindow(QMainWindow):
 
     def _update_add_button_state(self):
         if self._remaining_component_types():
-            self.ui.addComponentBtn.setEnabled(True)
-            self.ui.addComponentBtn.setToolTip("Add Process")
+            self.add_component_btn.setEnabled(True)
+            self.add_component_btn.setToolTip("Add Process")
         else:
-            self.ui.addComponentBtn.setEnabled(False)
-            self.ui.addComponentBtn.setToolTip("All processes already added")
+            self.add_component_btn.setEnabled(False)
+            self.add_component_btn.setToolTip("All processes already added")
 
     def edit_component_at_index(self, index):
         comp_data = self.table_manager.get_component_at_index(index)
@@ -176,7 +396,7 @@ class SimulationWindow(QMainWindow):
             return
 
         self.input_tiff_path = file_path
-        self.ui.inputDemLineEdit.setText(file_path)
+        self.input_dem_field.set_path(file_path)
         self._load_input_preview()
 
     def _on_browse_output_folder(self):
@@ -187,12 +407,12 @@ class SimulationWindow(QMainWindow):
         folder = QFileDialog.getExistingDirectory(
             self,
             "Select Output Folder",
-            self.ui.outputFolderLineEdit.text() or str(Config.OUTPUTS_DIR),
+            self.output_folder_field.path() or str(Config.OUTPUTS_DIR),
         )
         if not folder:
             return
 
-        self.ui.outputFolderLineEdit.setText(folder)
+        self.output_folder_field.set_path(folder)
         WindowManager.save_last_output_dir(folder)
 
     def _load_input_preview(self):
@@ -240,7 +460,7 @@ class SimulationWindow(QMainWindow):
         range so the user can sanity-check the input before running."""
         info = self.controller.get_geotiff_info(tiff_path)
         if not info:
-            self.ui.demInfoLabel.hide()
+            self.dem_info_label.hide()
             return
 
         elev = "n/a"
@@ -255,27 +475,26 @@ class SimulationWindow(QMainWindow):
 
         # Compact single line, but each value is labelled so the user knows what
         # it is (e.g. "Resolution: 1.0 m" rather than a bare "1.0 m").
-        self.ui.demInfoLabel.setText(
+        self.dem_info_label.setText(
             f"Size: {info['width']}×{info['height']} px "
             f"&nbsp;·&nbsp; Resolution: {resolution} "
             f"&nbsp;·&nbsp; CRS: {info['crs']} "
             f"&nbsp;·&nbsp; Elevation: {elev}"
         )
-        self.ui.demInfoLabel.setToolTip(
+        self.dem_info_label.setToolTip(
             f"Size: {info['width']} × {info['height']} px\n"
             f"Resolution: {resolution} (CRS units)\n"
             f"CRS: {info['crs']}\n"
             f"Elevation: {elev} (mean {info.get('mean_elev')} m)"
         )
-        self.ui.demInfoLabel.show()
+        self.dem_info_label.show()
             
     def _toggle_feature_tracking(self, checked):
-        self.ui.featureShapefileLabel.setVisible(checked)
-        self.ui.featureShapefileWidget.setVisible(checked)
-        self.ui.firstEffectThresholdLabel.setVisible(checked)
-        self.ui.firstEffectThresholdLineEdit.setVisible(checked)
+        # Hides or shows the whole form row: the label and its field together.
+        self.input_form.setRowVisible(self.feature_shapefile_field, checked)
+        self.input_form.setRowVisible(self.first_effect_threshold_edit, checked)
         if not checked:
-            self.ui.featureShapefileLineEdit.clear()
+            self.feature_shapefile_field.clear()
             self.map_widget.remove_overlay('feature-tracker')
 
     def _on_browse_feature_shapefile(self):
@@ -287,7 +506,7 @@ class SimulationWindow(QMainWindow):
             "Shapefiles (*.shp)"
         )
         if file_path:
-            self.ui.featureShapefileLineEdit.setText(file_path)
+            self.feature_shapefile_field.set_path(file_path)
 
             # Instantly draw the shapefile on the map and zoom to it.
             try:
@@ -320,16 +539,16 @@ class SimulationWindow(QMainWindow):
             
     def collect_simulation_params(self):
         """Builds the final payload dictionary to pass to the Simulation Engine."""
-        output_dir = self.ui.outputFolderLineEdit.text()
+        output_dir = self.output_folder_field.path()
         return SimulationValidator.validate_and_collect(
             parent_window=self,
             input_tiff_path=self.input_tiff_path,
             output_dir=output_dir,
-            period_text=self.ui.simulationPeriodLineEdit.text(),
-            time_step_text=self.ui.timeStepLineEdit.text(),
+            period_text=self.period_edit.text(),
+            time_step_text=self.time_step_edit.text(),
             simulation_number=self.controller.get_next_simulation_number(output_dir),
             components_list=self.table_manager.get_components(),
-            track_feature=self.ui.trackFeatureCheckBox.isChecked(),
-            feature_shapefile=self.ui.featureShapefileLineEdit.text(),
-            first_effect_threshold_text=self.ui.firstEffectThresholdLineEdit.text()
+            track_feature=self.track_feature_checkbox.isChecked(),
+            feature_shapefile=self.feature_shapefile_field.path(),
+            first_effect_threshold_text=self.first_effect_threshold_edit.text()
         )
