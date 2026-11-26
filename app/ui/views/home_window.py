@@ -5,6 +5,7 @@ from PyQt6.QtWidgets import (
 )
 from app.ui.views.simulation_window.simulation_window import SimulationWindow
 from app.ui.themes import primary_button_style
+from app.ui.widgets.scaled_image_label import ScaledImageLabel
 from app.core.config import Config
 from app.ui.window_manager import WindowManager
 from app.core.constants import HomeWindowConsts
@@ -98,16 +99,10 @@ class HomeWindow(QMainWindow):
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        self.image_label = QLabel()
-        self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.image_label.setStyleSheet("""
-            QLabel {
-                border: none;
-                background-color: transparent;
-                min-height: 400px;
-            }
-        """)
-        self.image_label.setScaledContents(True)
+        # Scales the picture to fill the panel while keeping its proportions.
+        self.image_label = ScaledImageLabel()
+        self.image_label.setMinimumHeight(400)
+        self.image_label.setStyleSheet("QLabel { border: none; background-color: transparent; }")
         layout.addWidget(self.image_label)
 
         return panel
@@ -124,17 +119,11 @@ class HomeWindow(QMainWindow):
             image_path = str(Config.RESOURCES_DIR / HomeWindowConsts.IMG_ABOUT_FILENAME)
             pixmap = QPixmap(image_path)
             if not pixmap.isNull():
-                self.image_label.setPixmap(pixmap.scaled(
-                    HomeWindowConsts.IMG_SCALED_WIDTH, HomeWindowConsts.IMG_SCALED_HEIGHT,
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation
-                ))
+                self.image_label.set_source_pixmap(pixmap)
             else:
                 self.image_label.setText(HomeWindowConsts.LBL_TITLE_FALLBACK)
-                self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         except Exception:
             self.image_label.setText(HomeWindowConsts.LBL_IMG_UNAVAILABLE)
-            self.image_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
 
     def start_simulation(self):
         # We don't save here because simple closeEvent might handle it,

@@ -1,0 +1,103 @@
+import os
+
+import pytest
+from PyQt6.QtCore import Qt
+from PyQt6.QtWidgets import QDialog, QFileDialog, QPushButton
+
+from app.ui.views.dialogs import add_component
+from app.ui.views.simulation_window.simulation_window import SimulationWindow
+
+
+@pytest.fixture
+def window(qtbot):
+    w = SimulationWindow()
+    qtbot.addWidget(w)
+    yield w
+    w.close()
+
+
+@pytest.fixture
+def auto_accept_dialogs(monkeypatch):
+    """Makes the add/edit dialog press Add by itself instead of waiting."""
+    def exec_and_add(dialog):
+        dialog.add_btn.click()
+        return QDialog.DialogCode.Accepted
+    monkeypatch.setattr(add_component.AddComponentDlg, "exec", exec_and_add)
+
+
+def click_browse(qtbot, field):
+    qtbot.mouseClick(field.findChild(QPushButton), Qt.MouseButton.LeftButton)
+
+
+def test_starts_with_defaults(window):
+    assert window.windowTitle() == "Simulation Setup"
+    assert window.period_edit.text()
+    assert window.time_step_edit.text()
+    assert window.output_folder_field.path()
+
+
+def test_feature_tracking_shows_and_hides_its_rows(window):
+    form = window.input_form
+    rows = (window.feature_shapefile_field, window.first_effect_threshold_edit)
+    assert not any(form.isRowVisible(r) for r in rows)
+
+    window.track_feature_checkbox.setChecked(True)
+    assert all(form.isRowVisible(r) for r in rows)
+
+    window.feature_shapefile_field.set_path("feature.shp")
+    window.track_feature_checkbox.setChecked(False)
+    assert not any(form.isRowVisible(r) for r in rows)
+    assert window.feature_shapefile_field.path() == ""
+
+
+def test_browsing_for_dem_and_output_folder(qtbot, window, monkeypatch, dem_path, tmp_path):
+    out_dir = str(tmp_path / "out")
+    monkeypatch.setattr(QFileDialog, "getOpenFileName", staticmethod(lambda *a, **k: (dem_path, "")))
+    monkeypatch.setattr(QFileDialog, "getExistingDirectory", staticmethod(lambda *a, **k: out_dir))
+
+    click_browse(qtbot, window.input_dem_field)
+    assert window.input_dem_field.path() == dem_path
+    assert window.input_tiff_path == dem_path
+    assert not window.dem_info_label.isHidden()
+
+    click_browse(qtbot, window.output_folder_field)
+    assert window.output_folder_field.path() == out_dir
+
+
+def test_run_without_processes_warns(qtbot, window, warnings_shown):
+    qtbot.mouseClick(window.run_simulation_btn, Qt.MouseButton.LeftButton)
+    assert warnings_shown and warnings_shown[0][0] == "No Processes Selected"
+
+
+def test_add_every_process_then_add_button_disables(window, auto_accept_dialogs):
+    components = window._remaining_component_types()
+    for component in components:
+        window._open_add_dialog(component)
+    assert window.component_table.rowCount() == len(components)
+    assert not window.add_component_btn.isEnabled()
+
+    window.edit_component_at_index(0)
+    assert window.component_table.rowCount() == len(components)
+
+
+def test_add_dialog_is_parented_to_the_window(window, monkeypatch):
+    parents = []
+
+    def exec_and_record(dialog):
+        parents.append(dialog.parent())
+        return QDialog.DialogCode.Rejected
+
+    monkeypatch.setattr(add_component.AddComponentDlg, "exec", exec_and_record)
+    window._open_add_dialog(window._remaining_component_types()[0])
+    assert parents == [window]
+
+
+def test_collects_a_valid_run(window, monkeypatch, auto_accept_dialogs, dem_path, tmp_path, warnings_shown):
+    window.input_tiff_path = dem_path
+    window.output_folder_field.set_path(str(tmp_path / "out"))
+    for component in window._remaining_component_types():
+        window._open_add_dialog(component)
+
+    params = window.collect_simulation_params()
+    assert params is not None, warnings_shown
+    assert os.path.isdir(tmp_path / "out")

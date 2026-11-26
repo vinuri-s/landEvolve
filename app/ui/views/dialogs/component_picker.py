@@ -4,6 +4,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 
 from app.controllers.component_controller import ComponentController
+from app.ui.themes import mark_secondary_text
 from app.ui.widgets.badge import make_badge
 
 
@@ -81,7 +82,8 @@ class ComponentTypePickerDialog(QDialog):
         if component.description:
             desc_label = QLabel(component.description)
             desc_label.setWordWrap(True)
-            desc_label.setStyleSheet("color: #B5B5B5; font-size: 12px; background: transparent;")
+            desc_label.setStyleSheet("font-size: 12px; background: transparent;")
+            mark_secondary_text(desc_label)
             text_layout.addWidget(desc_label)
 
         row_layout.addLayout(text_layout, 1)

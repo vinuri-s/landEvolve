@@ -158,8 +158,6 @@ class HomeWindowConsts:
     Presentation strings and configuration constants for the HomeWindow.
     """
     IMG_ABOUT_FILENAME = "about.jpg"
-    IMG_SCALED_WIDTH = 400
-    IMG_SCALED_HEIGHT = 300
     LBL_TITLE_FALLBACK = "LandEvolve Visualization"
     LBL_IMG_UNAVAILABLE = "Image not available"
 
@@ -214,5 +212,6 @@ class AddComponentDlgConsts:
     """
     Strings and configuration keys for AddComponentDlg.
     """
+    BTN_ADD = "Add"
     BTN_UPDATE = "Update"
     LBL_NO_DESCRIPTION = "No description available."

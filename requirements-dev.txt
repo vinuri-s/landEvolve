@@ -1,0 +1,6 @@
+# Everything needed to run the app, plus the test tools.
+#   pip install -r requirements-dev.txt
+#   python -m pytest
+-r requirements.txt
+pytest>=8
+pytest-qt>=4.4

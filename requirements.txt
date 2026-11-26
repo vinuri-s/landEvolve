@@ -5,8 +5,9 @@ rasterio>=1.2.0
 matplotlib>=3.4.0
 scipy>=1.7.0
 psutil>=5.8.0
-PyQt6 
-PyQt6-WebEngine
+# 6.4+ for QFormLayout.setRowVisible (used to show/hide whole form rows).
+PyQt6>=6.4
+PyQt6-WebEngine>=6.4
 plotly>=5.0.0
 geopandas==1.1.2
 fiona==1.10.1

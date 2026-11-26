@@ -24,6 +24,17 @@ def primary_button_style(font_size_px: int, padding: str) -> str:
     """
 
 
+def mark_secondary_text(label):
+    """Shows `label` in the theme's dimmer "secondary text" colour (for hints,
+    descriptions and stats). The colour itself lives in the theme stylesheets
+    below, so the text stays readable in both the dark and light themes
+    instead of being a fixed grey that only suits one of them."""
+    label.setProperty("secondary", True)
+    # Re-apply the stylesheet so the new property takes effect immediately.
+    label.style().unpolish(label)
+    label.style().polish(label)
+
+
 class ThemeManager:
     LIGHT = "light"
     DARK = "dark"
@@ -65,6 +76,7 @@ class ThemeManager:
         QLineEdit, QComboBox, QTextEdit { background-color: #252525; border: 1px solid #555555; border-radius: 4px; padding: 5px; color: #FFFFFF; }
         QTableWidget { gridline-color: #555555; background-color: #252525; }
         QHeaderView::section { background-color: #454545; color: white; padding: 4px; }
+        QLabel[secondary="true"] { color: #B5B5B5; }
         """
 
     def light_stylesheet(self):
@@ -77,4 +89,5 @@ class ThemeManager:
         QLineEdit, QComboBox, QTextEdit { background-color: #FFFFFF; border: 1px solid #CCCCCC; border-radius: 4px; padding: 5px; color: #000000; }
         QTableWidget { gridline-color: #CCCCCC; background-color: #FFFFFF; }
         QHeaderView::section { background-color: #E0E0E0; color: black; padding: 4px; }
+        QLabel[secondary="true"] { color: #555555; }
         """

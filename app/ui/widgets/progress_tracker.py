@@ -3,6 +3,7 @@ import datetime
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QProgressBar
 from PyQt6.QtCore import Qt, QTimer, QElapsedTimer
 from app.core.constants import ProgressTrackerWidgetConsts, SimulationStatsKeys
+from app.ui.themes import mark_secondary_text
 
 class ProgressTrackerWidget(QWidget):
     """
@@ -37,13 +38,15 @@ class ProgressTrackerWidget(QWidget):
         # Live Stats Labels
         stats_layout = QHBoxLayout()
         self.lbl_time = QLabel(ProgressTrackerWidgetConsts.DEFAULT_TIME)
-        self.lbl_time.setStyleSheet("font-size: 14px; color: #555;")
+        self.lbl_time.setStyleSheet("font-size: 14px;")
+        mark_secondary_text(self.lbl_time)
         stats_layout.addStretch()
         stats_layout.addWidget(self.lbl_time)
         stats_layout.addSpacing(20)
         
         self.lbl_ram = QLabel(ProgressTrackerWidgetConsts.DEFAULT_RAM)
-        self.lbl_ram.setStyleSheet("font-size: 14px; color: #555;")
+        self.lbl_ram.setStyleSheet("font-size: 14px;")
+        mark_secondary_text(self.lbl_ram)
         stats_layout.addWidget(self.lbl_ram)
         stats_layout.addStretch()
         layout.addLayout(stats_layout)

@@ -1,5 +1,5 @@
 from PyQt6.QtWidgets import (
-    QDialog, QGroupBox, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+    QDialog, QDialogButtonBox, QGroupBox, QLabel, QVBoxLayout, QWidget,
 )
 from PyQt6.QtCore import Qt, pyqtSignal
 from app.controllers.component_controller import ComponentController
@@ -14,8 +14,10 @@ class AddComponentDlg(QDialog):
     """
     component_added = pyqtSignal(object, dict)
 
-    def __init__(self, component, initial_params=None):
-        super().__init__()
+    def __init__(self, component, initial_params=None, parent=None):
+        # With a parent, the dialog opens centred over that window and doesn't
+        # get a taskbar entry of its own.
+        super().__init__(parent)
         self._build_ui()
         self.controller = ComponentController()
 
@@ -34,6 +36,7 @@ class AddComponentDlg(QDialog):
         self.description_label.setText(component.description or AddComponentDlgConsts.LBL_NO_DESCRIPTION)
         self.load_component_data(component, initial_params)
         self.setup_connections()
+        self._focus_first_field()
 
     def _build_ui(self):
         """Description at the top, the parameter form in the middle (filled
@@ -54,17 +57,19 @@ class AddComponentDlg(QDialog):
         self.params_layout = QVBoxLayout(params_group)
         layout.addWidget(params_group, 1)
 
-        button_layout = QHBoxLayout()
-        button_layout.addStretch()
-        self.add_btn = QPushButton("Add")
-        self.cancel_btn = QPushButton("Cancel")
-        button_layout.addWidget(self.add_btn)
-        button_layout.addWidget(self.cancel_btn)
-        layout.addLayout(button_layout)
+        # QDialogButtonBox puts Add/Cancel in each platform's usual order
+        # (e.g. Cancel first on macOS) and makes Add the Enter-key default.
+        self.button_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.add_btn = self.button_box.button(QDialogButtonBox.StandardButton.Ok)
+        self.add_btn.setText(AddComponentDlgConsts.BTN_ADD)
+        self.cancel_btn = self.button_box.button(QDialogButtonBox.StandardButton.Cancel)
+        layout.addWidget(self.button_box)
 
     def setup_connections(self):
-        self.add_btn.clicked.connect(self.add_component)
-        self.cancel_btn.clicked.connect(self.reject)
+        self.button_box.accepted.connect(self.add_component)
+        self.button_box.rejected.connect(self.reject)
         # `finished` fires on accept/reject/close alike (unlike closeEvent,
         # which accept()/reject() don't trigger), so this is the one place
         # that reliably runs to release the DB session(s) this dialog opened
@@ -119,3 +124,13 @@ class AddComponentDlg(QDialog):
         if params:
             form.set_form_data(params)
         self.params_layout.addWidget(form)
+
+    def _focus_first_field(self):
+        """Puts the cursor in the first input of the form, so the user can
+        start typing straight away instead of landing on the Add button."""
+        if self.dynamic_form is None:
+            return
+        for widget in self.dynamic_form.findChildren(QWidget):
+            if widget.focusPolicy() & Qt.FocusPolicy.TabFocus and widget.isEnabled():
+                widget.setFocus()
+                return

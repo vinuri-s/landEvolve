@@ -12,7 +12,7 @@ from app.ui.views.dialogs.component_picker import ComponentTypePickerDialog
 from app.ui.views.simulation_results import SimulationResultsWindow
 from app.core.logging import log_action
 from app.ui.views.simulation_window.map_view import MapViewWidget
-from app.ui.themes import primary_button_style
+from app.ui.themes import mark_secondary_text, primary_button_style
 from app.ui.widgets.component_table import ComponentTableManager
 from app.ui.widgets.file_browse_field import FileBrowseField
 from app.ui.widgets.info_icon import make_info_icon, make_label_with_info
@@ -255,7 +255,8 @@ class SimulationWindow(QMainWindow):
         self.dem_info_label = QLabel()
         self.dem_info_label.setWordWrap(True)
         self.dem_info_label.setTextFormat(Qt.TextFormat.RichText)
-        self.dem_info_label.setStyleSheet("color: #d8d8d8; font-size: 11px; padding: 1px 2px;")
+        self.dem_info_label.setStyleSheet("font-size: 11px; padding: 1px 2px;")
+        mark_secondary_text(self.dem_info_label)
         self.dem_info_label.hide()
         group_layout.addWidget(self.dem_info_label, 0)
 
@@ -344,9 +345,11 @@ class SimulationWindow(QMainWindow):
             self._open_add_dialog(picker.selected_component)
 
     def _open_add_dialog(self, component):
-        dlg = AddComponentDlg(component=component)
+        dlg = AddComponentDlg(component=component, parent=self)
         dlg.component_added.connect(lambda c, params: self.table_manager.add_component(c, params))
         dlg.exec()
+        # Parented to this window, so free it now rather than when the window closes.
+        dlg.deleteLater()
 
     def _remaining_component_types(self):
         """Component types not already in the table -- what the picker offers."""
@@ -369,7 +372,7 @@ class SimulationWindow(QMainWindow):
         component = comp_data[ComponentDataKeys.COMPONENT]
         params = comp_data[ComponentDataKeys.PARAMS]
 
-        dlg = AddComponentDlg(component=component, initial_params=params)
+        dlg = AddComponentDlg(component=component, initial_params=params, parent=self)
 
         def update_data(new_comp, new_params):
              self.table_manager.update_component(index, new_comp, new_params)
@@ -379,6 +382,7 @@ class SimulationWindow(QMainWindow):
 
         # Show the dialog
         dlg.exec()
+        dlg.deleteLater()
 
 
     def _on_browse_input_dem(self):
