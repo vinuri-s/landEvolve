@@ -1,0 +1,21 @@
+<!DOCTYPE html>
+<!--
+  Location preview map on the Simulation Setup screen (see map_view.py).
+  Python fills in $latitude and $longitude; map.js reads them from <body>.
+-->
+<html>
+<head>
+    <title>MapLibre Map</title>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.css"/>
+    <script src="https://unpkg.com/maplibre-gl@3.6.2/dist/maplibre-gl.js"></script>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.4.0/css/all.min.css"/>
+    <link rel="stylesheet" href="map.css"/>
+    <script src="map.js"></script>
+</head>
+<body data-latitude="$latitude" data-longitude="$longitude">
+    <div id="map"></div>
+    <button id="toggle-3d-btn" onclick="toggle3D()"><i class="fas fa-cube"></i> 3D View</button>
+</body>
+</html>

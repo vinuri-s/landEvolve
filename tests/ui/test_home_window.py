@@ -1,4 +1,6 @@
 from PyQt6.QtCore import Qt
+from PyQt6.QtGui import QTextDocument
+from PyQt6.QtWidgets import QLabel
 
 from app.ui.views import home_window
 
@@ -8,6 +10,17 @@ def test_builds_with_title_and_image(qtbot):
     qtbot.addWidget(window)
     assert window.windowTitle() == "LandEvolve"
     assert not window.image_label.pixmap().isNull()
+
+
+def test_shows_the_intro_text_from_its_file(qtbot):
+    window = home_window.HomeWindow()
+    qtbot.addWidget(window)
+    intro = next(label for label in window.findChildren(QLabel) if "landscape evolution model" in label.text())
+    assert intro.textFormat() == Qt.TextFormat.RichText
+
+    shown = QTextDocument()
+    shown.setHtml(intro.text())
+    assert shown.toPlainText().startswith("LandEvolve is a desktop")  # tags and comment not shown
 
 
 def test_image_keeps_its_proportions(qtbot):
@@ -38,3 +51,12 @@ def test_start_button_opens_setup_and_closes_home(qtbot, monkeypatch):
     qtbot.mouseClick(window.start_simulation_btn, Qt.MouseButton.LeftButton)
     assert len(opened) == 1
     assert not window.isVisible()
+
+
+def test_shows_a_card_for_each_feature(qtbot):
+    from PyQt6.QtWidgets import QFrame
+    from app.core.constants import HomeWindowConsts
+    window = home_window.HomeWindow()
+    qtbot.addWidget(window)
+    cards = [f for f in window.findChildren(QFrame) if f.objectName() == "featureCard"]
+    assert len(cards) == len(HomeWindowConsts.FEATURES)

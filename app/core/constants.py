@@ -160,6 +160,18 @@ class HomeWindowConsts:
     IMG_ABOUT_FILENAME = "about.jpg"
     LBL_TITLE_FALLBACK = "LandEvolve Visualization"
     LBL_IMG_UNAVAILABLE = "Image not available"
+    LBL_KICKER = "LANDSCAPE EVOLUTION MODELLING"
+    LBL_SUBTITLE = "Watch real terrain reshape over decades to millennia."
+    LBL_START_HINT = "Configure and run your first model in minutes."
+    # (heading, description) for each feature card on the Home screen.
+    FEATURES = (
+        ("Build your model", "Assemble a simulation from interchangeable earth surface processes."),
+        ("Real-world drivers", "Erosion shaped by precipitation, vegetation, lithology and uplift."),
+        ("Explore the results", "2D maps, an interactive 3D surface and a scrubbable erosion timeline."),
+        ("Analyse and export", "Drainage, soil thickness and sediment budgets; export GeoTIFFs."),
+    )
+    # Short labels shown as chips under the illustration.
+    CHIPS = ("2D maps", "3D surface", "Erosion timeline", "GeoTIFF export")
 
 
 class DynamicFormConsts:

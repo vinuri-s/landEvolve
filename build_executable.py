@@ -57,6 +57,8 @@ def build_app():
     #
     # Only READ-ONLY assets the app loads at runtime are bundled:
     #   - resources/about.jpg : home-screen image
+    #   - resources/web       : HTML/CSS/JS pages for the map preview
+    #   - resources/text      : rich text shown in the windows (e.g. Home intro)
     # The SQLite DB is NOT bundled: Config.init_directories() + main.py's
     # db_manager.create_tables() + seed_database() create and populate it
     # fresh at first launch from app/data/seed.py, so there's no binary DB
@@ -68,6 +70,8 @@ def build_app():
     sep = os.pathsep
     add_data = [
         f"--add-data=resources/about.jpg{sep}resources",
+        f"--add-data=resources/web{sep}resources/web",
+        f"--add-data=resources/text{sep}resources/text",
     ]
 
     # --collect-all=landlab pulls in every optional dependency of every
