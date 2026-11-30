@@ -19,7 +19,16 @@ class SimulationStatsDialog(QDialog):
         self.sim_params = sim_params
         self.output_data = output_data
         self.setup_ui()
-        
+
+    @staticmethod
+    def _caption(text):
+        """A bold label for a metric's name."""
+        label = QLabel(text)
+        font = label.font()
+        font.setBold(True)
+        label.setFont(font)
+        return label
+
     def setup_ui(self):
         self.setWindowTitle(SimulationStatsDialogConsts.WINDOW_TITLE)
         self.setMinimumSize(500, 400)
@@ -54,17 +63,17 @@ class SimulationStatsDialog(QDialog):
         perf_group = QGroupBox(SimulationStatsDialogConsts.GROUP_PERFORMANCE)
         perf_layout = QGridLayout(perf_group)
         
-        perf_layout.addWidget(QLabel(SimulationStatsDialogConsts.LBL_TOTAL_TIME), 0, 0)
+        perf_layout.addWidget(self._caption(SimulationStatsDialogConsts.LBL_TOTAL_TIME), 0, 0)
         perf_layout.addWidget(QLabel(total_time_str), 0, 1)
-        perf_layout.addWidget(QLabel(SimulationStatsDialogConsts.LBL_START_TIME), 1, 0)
+        perf_layout.addWidget(self._caption(SimulationStatsDialogConsts.LBL_START_TIME), 1, 0)
         perf_layout.addWidget(QLabel(start_time_str), 1, 1)
-        perf_layout.addWidget(QLabel(SimulationStatsDialogConsts.LBL_END_TIME), 2, 0)
+        perf_layout.addWidget(self._caption(SimulationStatsDialogConsts.LBL_END_TIME), 2, 0)
         perf_layout.addWidget(QLabel(end_time_str), 2, 1)
-        perf_layout.addWidget(QLabel(SimulationStatsDialogConsts.LBL_PEAK_RAM), 3, 0)
+        perf_layout.addWidget(self._caption(SimulationStatsDialogConsts.LBL_PEAK_RAM), 3, 0)
         perf_layout.addWidget(QLabel(f"{peak_ram:.1f} MB"), 3, 1)
-        perf_layout.addWidget(QLabel(SimulationStatsDialogConsts.LBL_FINAL_RAM), 4, 0)
+        perf_layout.addWidget(self._caption(SimulationStatsDialogConsts.LBL_FINAL_RAM), 4, 0)
         perf_layout.addWidget(QLabel(f"{final_ram:.1f} MB"), 4, 1)
-        perf_layout.addWidget(QLabel(SimulationStatsDialogConsts.LBL_AVERAGE_RAM), 5, 0)
+        perf_layout.addWidget(self._caption(SimulationStatsDialogConsts.LBL_AVERAGE_RAM), 5, 0)
         perf_layout.addWidget(QLabel(avg_ram_str), 5, 1)
         
         perf_group.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
