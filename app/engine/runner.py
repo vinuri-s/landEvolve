@@ -18,6 +18,9 @@ from app.engine.io import (
     plot_topography,
     plot_difference,
     plot_erosion_deposition_mask,
+    DIFF_SUBTITLE,
+    DIFF_SUBTITLE_WITH_UPLIFT,
+    GEOMORPHIC_SUBTITLE,
 )
 from app.engine.visualization import (
     diagnose_space_regime,
@@ -31,6 +34,7 @@ from app.engine.science_plots import (
     plot_drainage_network,
     plot_soil_thickness,
     plot_change_events_map,
+    plot_change_profiles,
 )
 from app.core.config import Config
 from app.core.logging.manager import LogManager
@@ -119,6 +123,33 @@ class SimulationRunner:
         self._logger.info(line)
         if self.progress_callback:
             self.progress_callback(p, msg)
+
+    @staticmethod
+    def _headline_summary(change, class_info, grid, total_time, uplift_removed=False):
+        """Plain headline numbers for the results banner: volumes moved, the
+        deepest lowering / highest raising, and how much of the area eroded,
+        stayed stable or received sediment (same classes as the
+        erosion/deposition map)."""
+        v = np.asarray(change, dtype=float)
+        v = v[np.isfinite(v)]
+        cell_area = float(grid.dx) * float(grid.dy)
+        fr = class_info.get("fractions", {}) if class_info else {}
+        eroded = float(-v[v < 0].sum() * cell_area) if v.size else 0.0
+        deposited = float(v[v > 0].sum() * cell_area) if v.size else 0.0
+        return {
+            "period_years": float(total_time),
+            "area_km2": float(v.size * cell_area / 1e6),
+            "eroded_volume_m3": eroded,
+            "deposited_volume_m3": deposited,
+            "net_loss_m3": eroded - deposited,
+            "max_lowering_m": float(max(-v.min(), 0.0)) if v.size else 0.0,
+            "max_raising_m": float(max(v.max(), 0.0)) if v.size else 0.0,
+            "pct_eroding": 100.0 * (fr.get(-2, 0.0) + fr.get(-1, 0.0)),
+            "pct_stable": 100.0 * fr.get(0, 0.0),
+            "pct_depositing": 100.0 * (fr.get(1, 0.0) + fr.get(2, 0.0)),
+            "stable_threshold_m": float(class_info.get("stable", 0.0)) if class_info else 0.0,
+            "uplift_removed": bool(uplift_removed),
+        }
 
     def _name(self, comp):
         return getattr(comp, "name", None) or getattr(comp, "__name__", None)
@@ -353,25 +384,34 @@ class SimulationRunner:
 
         self.log(85, "Saving outputs...")
 
+        # Real cell size (metres) so every map is labelled in m/km with a
+        # scale bar instead of raw grid columns/rows.
+        cell_size = (float(grid.dx), float(grid.dy))
+
         self.log(85, "Plotting initial terrain...")
-        plot_topography(initial, grid.shape, "Initial", str(self.output_dir / "init.png"))
+        plot_topography(initial, grid.shape, "Starting Terrain (year 0)",
+                        str(self.output_dir / "init.png"), cell_size=cell_size)
         self.log(85, "Writing init.tif...")
         save_geotiff(str(self.output_dir / "init.tif"), initial, tif)
         self.log(86, "Plotting final terrain...")
-        plot_topography(final, grid.shape, "Final", str(self.output_dir / "final.png"))
-        diff_sub = ("final − initial (total surface change, incl. uplift)"
-                    if cumulative_uplift is not None
-                    else "final − initial (surface change)")
+        plot_topography(final, grid.shape, f"Terrain After {total_time:g} Years",
+                        str(self.output_dir / "final.png"), cell_size=cell_size)
+        diff_sub = DIFF_SUBTITLE_WITH_UPLIFT if cumulative_uplift is not None else DIFF_SUBTITLE
         self.log(87, "Plotting difference map...")
         max_diff = plot_difference(diff, grid.shape, "Difference Map", str(self.output_dir / "diff.png"),
-                                   hillshade_elev=final, subtitle=diff_sub)
+                                   hillshade_elev=final, subtitle=diff_sub, cell_size=cell_size)
 
-        # Erosion/deposition categorical mask (magnitude-independent).
-        self.log(88, "Plotting erosion/deposition mask...")
+        # Five-class erosion/deposition map (strong/moderate erosion, stable,
+        # moderate/strong deposition). Its class shares also feed the
+        # headline summary, so the numbers and the map always agree.
+        self.log(88, "Plotting erosion/deposition map...")
         mask_png = str(self.output_dir / "mask.png")
-        plot_erosion_deposition_mask(signal_diff, grid.shape, mask_png,
-                                     uplift_removed=cumulative_uplift is not None,
-                                     hillshade_elev=final, reference_tif=tif)
+        _, class_info = plot_erosion_deposition_mask(
+            signal_diff, grid.shape, mask_png,
+            uplift_removed=cumulative_uplift is not None,
+            hillshade_elev=final, reference_tif=tif, cell_size=cell_size)
+        summary = self._headline_summary(signal_diff, class_info, grid, total_time,
+                                         uplift_removed=cumulative_uplift is not None)
 
         self.log(89, "Writing final.tif...")
         save_geotiff(str(self.output_dir / "final.tif"), final, tif)
@@ -385,7 +425,7 @@ class SimulationRunner:
             geomorphic_diff_png = str(self.output_dir / "diff_geomorphic.png")
             plot_difference(geomorphic_diff, grid.shape, "Geomorphic Change",
                             geomorphic_diff_png, hillshade_elev=final,
-                            subtitle="final − initial − cumulative uplift (erosion/deposition only)")
+                            subtitle=GEOMORPHIC_SUBTITLE, cell_size=cell_size)
             self.log(89, "Writing diff_geomorphic.tif and uplift.tif...")
             save_geotiff(str(self.output_dir / "diff_geomorphic.tif"), geomorphic_diff, tif)
             # Cumulative uplift raster, so the 3D view can subtract it on demand.
@@ -412,7 +452,7 @@ class SimulationRunner:
         timeline_html = str(self.output_dir / "sediment_timeline.html")
         timeline_result = generate_sediment_timeline_html(
             sediment_snapshots, timeline_times, grid.shape, timeline_html,
-            elevation=terrain_snapshots,
+            elevation=terrain_snapshots, cell_size=cell_size,
         )
         if timeline_result is False:
             timeline_html = None
@@ -424,6 +464,7 @@ class SimulationRunner:
         terrain_timeline_html = str(self.output_dir / "terrain_timeline.html")
         terrain_timeline_result = generate_terrain_timeline_html(
             terrain_snapshots, timeline_times, grid.shape, terrain_timeline_html,
+            cell_size=cell_size,
         )
         if terrain_timeline_result is False:
             terrain_timeline_html = None
@@ -479,15 +520,15 @@ class SimulationRunner:
         for i, t in enumerate(timeline_times):
             idx = str(i).zfill(n_pad)
             plot_topography(
-                terrain_snapshots[i], grid.shape, f"t={t:.0f}",
+                terrain_snapshots[i], grid.shape, f"Terrain at Year {t:.0f}",
                 str(dem_snapshots_dir / f"dem_{idx}_t{t:.0f}.png"),
-                vmin=dem_vmin, vmax=dem_vmax,
+                vmin=dem_vmin, vmax=dem_vmax, cell_size=cell_size,
             )
             plot_difference(
-                sediment_snapshots[i], grid.shape, f"Change @ t={t:.0f}",
+                sediment_snapshots[i], grid.shape, f"Change After {t:.0f} Years",
                 str(diff_snapshots_dir / f"diff_{idx}_t{t:.0f}.png"),
                 vmin=-diff_scale, vmax=diff_scale,
-                hillshade_elev=terrain_snapshots[i],
+                hillshade_elev=terrain_snapshots[i], cell_size=cell_size,
             )
 
         # ---- Scientific / geomorphic analysis plots ----
@@ -525,13 +566,19 @@ class SimulationRunner:
             input_tiff=tif,
             change_threshold=float(self.params.get("first_effect_threshold", 0.01)),
             uplift_removed=cumulative_uplift is not None,
-            elevation=final)
+            elevation=final, cell_size=cell_size)
+        self.log(98, "Plotting change profiles...")
+        profile_plot = plot_change_profiles(
+            grid, terrain_snapshots, timeline_times,
+            str(self.output_dir / "profiles.png"),
+            change=signal_diff, uplift_removed=cumulative_uplift is not None)
 
         science_plots = {
             "flux_plot": flux_plot,
             "drainage_network_plot": drainage_network_plot,
             "soil_thickness_plot": soil_thickness_plot,
             "change_events_plot": change_events_plot,
+            "profile_plot": profile_plot,
         }
 
         # Use the uplift-corrected signal here too (like every other diagnostic
@@ -584,6 +631,8 @@ class SimulationRunner:
             "drainage_network_plot": science_plots["drainage_network_plot"],
             "soil_thickness_plot": science_plots["soil_thickness_plot"],
             "change_events_plot": science_plots["change_events_plot"],
+            "profile_plot": science_plots["profile_plot"],
+            "summary": summary,
             "diff_max": max_diff,
             "grid_size": f"{grid.shape[0]} × {grid.shape[1]}",
             "diag_abs_max_change": diag["abs_max_change"],

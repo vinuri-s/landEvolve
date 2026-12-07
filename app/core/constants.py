@@ -57,6 +57,8 @@ class SimulationResultKeys:
     DRAINAGE_NETWORK_PLOT = "drainage_network_plot"
     SOIL_THICKNESS_PLOT = "soil_thickness_plot"
     CHANGE_EVENTS_PLOT = "change_events_plot"
+    PROFILE_PLOT = "profile_plot"
+    SUMMARY = "summary"
     OUTPUT_DIR = "output_dir"
     GRID_SIZE = "grid_size"
     DIFF_MAX = "diff_max"

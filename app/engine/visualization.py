@@ -151,6 +151,29 @@ def diagnose_space_regime(z_diff):
 # -----------------------------
 # Read + downsample GeoTIFF
 # -----------------------------
+def _distance_axes(n_rows, n_cols, cell_x, cell_y):
+    """Plotly axis settings that label a pixel-indexed heatmap/surface in
+    metres or km from the south-west corner (row 0 = north edge). Returns
+    (xaxis, yaxis) dicts to merge into the layout, or (None, None) when the
+    cell size is unknown so the caller keeps its grid-column/row labels."""
+    if not cell_x or not cell_y or cell_x <= 0 or cell_y <= 0:
+        return None, None
+    from app.engine.map_axes import axis_ticks
+    use_km = max(n_cols * cell_x, n_rows * cell_y) >= 2000.0
+    unit = "km" if use_km else "m"
+    xv, xt, _ = axis_ticks(n_cols, cell_x, use_km=use_km)
+    yv, yt, _ = axis_ticks(n_rows, cell_y, reverse=True, use_km=use_km)
+    return (dict(tickmode="array", tickvals=xv, ticktext=xt, title=f"Distance east ({unit})"),
+            dict(tickmode="array", tickvals=yv, ticktext=yt, title=f"Distance north ({unit})"))
+
+
+def _downsample_steps(shape, max_dim):
+    """Row/column strides used when a grid is thinned to max_dim for HTML."""
+    if shape[0] > max_dim or shape[1] > max_dim:
+        return max(1, shape[0] // max_dim), max(1, shape[1] // max_dim)
+    return 1, 1
+
+
 def read_and_downsample(path, max_dim=400):
 
     if not os.path.exists(path):
@@ -293,6 +316,27 @@ def generate_3d_comparison_html(
         # -----------------------------
         fig = go.Figure(data=[trace_final, trace_input, trace_diff])
 
+        # Real-world distance axes (m / km) when the GeoTIFF is in metres;
+        # read_and_downsample may have thinned the grid, so scale the cell
+        # size by the same stride.
+        from app.engine.map_axes import cell_size_from_tif
+        _x3d = dict(title='Easting (grid columns)')
+        _y3d = dict(title='Northing (grid rows)', autorange='reversed')
+        _cs = cell_size_from_tif(output_tiff)
+        if _cs:
+            try:
+                with rasterio.open(output_tiff) as _src:
+                    _full = (_src.height, _src.width)
+                _sr = max(1, round(_full[0] / z_final.shape[0]))
+                _sc = max(1, round(_full[1] / z_final.shape[1]))
+                _xa, _ya = _distance_axes(z_final.shape[0], z_final.shape[1],
+                                          _cs[0] * _sc, _cs[1] * _sr)
+                if _xa:
+                    _x3d = _xa
+                    _y3d = dict(_ya, autorange='reversed')
+            except Exception:
+                pass
+
         # Pin the shared z-axis to the true elevation range (union of input and
         # final, computed above) so the 3D scale matches the 2D maps exactly,
         # instead of relying on Plotly's ~5% auto-padding which makes the max
@@ -301,12 +345,12 @@ def generate_3d_comparison_html(
 
         # One-line caption per mode, so the viewer always knows what the surface
         # is showing (and that tectonic uplift was removed from the difference).
-        _diff_caption = ("Erosion (red) / deposition (blue) — "
-                         + ("final − initial − uplift (geomorphic only)"
-                            if uplift_subtracted else "final − initial"))
+        _diff_caption = ("Final terrain coloured by change: red = ground lowered (eroded), "
+                         "blue = ground raised (deposited)"
+                         + (" — tectonic uplift removed" if uplift_subtracted else ""))
         _caps = {
-            "out":  "Evolved (final) terrain — surface elevation (m)",
-            "in":   "Starting (initial) terrain — surface elevation (m)",
+            "out":  "Terrain at the end of the run — colour shows ground height (m)",
+            "in":   "Terrain at the start of the run — colour shows ground height (m)",
             "diff": _diff_caption,
         }
         def _titled(cap):
@@ -322,11 +366,11 @@ def generate_3d_comparison_html(
             margin=dict(l=0, r=0, b=0, t=64),
             scene=dict(
                 domain=dict(x=[0, 1], y=[0, 1]),
-                xaxis_title='Easting (columns)',
+                xaxis=_x3d,
                 # Row 0 of the raster is north; Plotly maps rows to y increasing
                 # upward, so reverse it to keep north at the top like the 2D maps.
-                yaxis=dict(title='Northing (rows)', autorange='reversed'),
-                zaxis_title='Elevation / Change (m)',
+                yaxis=_y3d,
+                zaxis_title='Ground height (m)',
                 zaxis=dict(range=z_range) if z_range else dict(),
                 # aspectmode must be 'manual' for the given aspectratio to
                 # actually take effect -- without it Plotly silently falls
@@ -383,6 +427,18 @@ def generate_3d_comparison_html(
 # -----------------------------
 # Sediment-flow timeline animation (Plotly slider)
 # -----------------------------
+def _timeline_axes(full_shape, shown_shape, max_dim, cell_size):
+    """Axis dicts (title + distance ticks) for a timeline heatmap that may have
+    been thinned from full_shape to shown_shape."""
+    if cell_size:
+        dx, dy = (cell_size if isinstance(cell_size, (tuple, list)) else (cell_size, cell_size))
+        sr, sc = _downsample_steps(full_shape, max_dim)
+        xa, ya = _distance_axes(shown_shape[0], shown_shape[1], float(dx) * sc, float(dy) * sr)
+        if xa:
+            return xa, ya
+    return dict(title="Easting (grid columns)"), dict(title="Northing (grid rows)")
+
+
 def _hillshade_data_uri(elevation, shape, target_shape):
     """Render a grayscale hillshade of `elevation` (reshaped to `shape`, then
     downsampled/cropped to `target_shape` to line up pixel-for-pixel with the
@@ -409,7 +465,8 @@ def _hillshade_data_uri(elevation, shape, target_shape):
 
 
 def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
-                                    vmin=None, vmax=None, max_dim=400, elevation=None):
+                                    vmin=None, vmax=None, max_dim=400, elevation=None,
+                                    cell_size=None):
     """Build an interactive, scrubbable heatmap animation of cumulative
     erosion/deposition over simulation time.
 
@@ -518,12 +575,15 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
             for i in range(len(frames_data))
         ]
 
+        _xa, _ya = _timeline_axes(shape, frames_data[0].shape, max_dim, cell_size)
         fig.update_layout(
-            title="Cumulative Erosion / Deposition Over Time",
+            title=dict(text="How the Ground Has Changed So Far"
+                       "<br><span style='font-size:13px;color:gray'>Change since the start: "
+                       "red = ground lowered (eroded), blue = ground raised (deposited). "
+                       "Press Play or drag the slider (years).</span>"),
             autosize=True,
-            yaxis=dict(autorange="reversed", scaleanchor="x",
-                       constrain="domain", title="Northing (rows)"),
-            xaxis=dict(constrain="domain", title="Easting (columns)"),
+            yaxis=dict(autorange="reversed", scaleanchor="x", constrain="domain", **_ya),
+            xaxis=dict(constrain="domain", **_xa),
             # Initial/fallback background; each frame's own layout (set
             # above) overrides this with that frame's own hillshade as the
             # slider/play moves through the animation.
@@ -575,7 +635,8 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
 # -----------------------------
 # Terrain-elevation timeline animation (Plotly slider)
 # -----------------------------
-def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, max_dim=400):
+def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, max_dim=400,
+                                   cell_size=None):
     """Build an interactive, scrubbable heatmap animation of the actual
     terrain elevation surface evolving over time.
 
@@ -680,12 +741,15 @@ def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, ma
             for i in range(len(frames_data))
         ]
 
+        _xa, _ya = _timeline_axes(shape, frames_data[0].shape, max_dim, cell_size)
         fig.update_layout(
-            title="Terrain Elevation Over Time",
+            title=dict(text="Terrain Through Time"
+                       "<br><span style='font-size:13px;color:gray'>Colour shows ground height (m); "
+                       "shading shows the hills and valleys. Press Play or drag the slider (years). "
+                       "For the change itself, see the Erosion Timeline tab.</span>"),
             autosize=True,
-            yaxis=dict(autorange="reversed", scaleanchor="x",
-                       constrain="domain", title="Northing (rows)"),
-            xaxis=dict(constrain="domain", title="Easting (columns)"),
+            yaxis=dict(autorange="reversed", scaleanchor="x", constrain="domain", **_ya),
+            xaxis=dict(constrain="domain", **_xa),
             # Initial/fallback background; each frame's own layout (set
             # above) overrides this with that frame's own hillshade.
             images=[bg_image(hillshade_uris[0])] if hillshade_uris else [],
@@ -990,8 +1054,9 @@ def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax
         # title, unlike the very first version the user saw.
         is_geomorphic = "geomorphic" in os.path.basename(diff_tif_path).lower()
         title = "Geomorphic Change" if is_geomorphic else "Difference Map"
-        subtitle = ("final − initial − cumulative uplift (erosion/deposition only)"
-                    if is_geomorphic else "final − initial (surface change)")
+        from app.engine.io import DIFF_SUBTITLE, GEOMORPHIC_SUBTITLE
+        from app.engine.map_axes import cell_size_from_tif
+        subtitle = GEOMORPHIC_SUBTITLE if is_geomorphic else DIFF_SUBTITLE
 
         return plot_difference(
             data,
@@ -1003,6 +1068,7 @@ def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax
             scaling=scaling,
             hillshade_elev=hillshade_elev,
             subtitle=subtitle,
+            cell_size=cell_size_from_tif(diff_tif_path),
         )
 
     except Exception as e:

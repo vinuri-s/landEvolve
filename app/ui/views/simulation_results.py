@@ -104,6 +104,13 @@ class SimulationResultsWindow(QMainWindow):
                 color: #ffffff;
             }
         """)
+        # Headline numbers ("how much changed?") above every tab, so the
+        # answer is visible before the reader opens any map.
+        summary = (self.output_data or {}).get(SimulationResultKeys.SUMMARY)
+        if summary:
+            from app.ui.widgets.summary_banner import SummaryBanner
+            main_layout.addWidget(SummaryBanner(summary))
+
         main_layout.addWidget(self.tabs)
         
         # --- Tab 1: 2D Visualization (Carousel) ---
@@ -219,6 +226,7 @@ class SimulationResultsWindow(QMainWindow):
 
         plots = [
             ("Erosion / Deposition Map", self.image_paths.get(SimulationResultKeys.MASK_PLOT)),
+            ("Profiles: How Much the Ground Changed", self.image_paths.get(SimulationResultKeys.PROFILE_PLOT)),
             ("Onset and Peak of Landscape Change", self.image_paths.get(SimulationResultKeys.CHANGE_EVENTS_PLOT)),
             ("Soil / Alluvium Thickness", self.image_paths.get(SimulationResultKeys.SOIL_THICKNESS_PLOT)),
             ("Sediment Budget Over Time", self.image_paths.get(SimulationResultKeys.FLUX_PLOT)),

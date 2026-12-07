@@ -3,6 +3,18 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import SymLogNorm, ListedColormap, BoundaryNorm, LightSource, LinearSegmentedColormap, Normalize
 import numpy as np
 
+from app.engine.map_axes import apply_map_axes
+
+# Plain-language captions shared by the run's own plots and the 2D tab's
+# interactive regeneration (visualization.regenerate_2d_difference_map), so a
+# rescaled map never shows different wording than the original.
+DIFF_SUBTITLE = ("How much the ground changed over the run: red = lowered (eroded), "
+                 "blue = raised (sediment deposited)")
+DIFF_SUBTITLE_WITH_UPLIFT = ("How much the ground changed over the run, including tectonic uplift: "
+                             "red = lowered, blue = raised")
+GEOMORPHIC_SUBTITLE = ("Erosion and deposition only (tectonic uplift removed): "
+                       "red = lowered, blue = raised")
+
 
 # Earth-tone elevation colormap (green lowland -> olive -> brown -> pale tan
 # highland), used with hillshading in plot_topography so terrain reads like a
@@ -42,7 +54,8 @@ def save_geotiff(filename, data, reference_tif):
     except Exception as e:
         print(f"Error saving GeoTIFF {filename}: {e}")
 
-def plot_topography(data, shape, title, output_path, cmap=None, vmin=None, vmax=None):
+def plot_topography(data, shape, title, output_path, cmap=None, vmin=None, vmax=None,
+                    cell_size=None, subtitle=None):
     """Render terrain as shaded relief: an earth-tone elevation colormap blended
     with a sun-angle hillshade, so the output reads like a natural aerial/
     satellite photo of the terrain rather than a flat elevation-colored map.
@@ -89,15 +102,15 @@ def plot_topography(data, shape, title, output_path, cmap=None, vmin=None, vmax=
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=Normalize(vmin=vmin, vmax=vmax))
     fig.colorbar(sm, ax=ax, label='Elevation (m)')
 
-    _titled(ax, f"{title} Terrain", "Ground-surface elevation (m), hillshaded")
-    ax.set_xlabel("Easting (columns)", fontsize=12)
-    ax.set_ylabel("Northing (rows)", fontsize=12)
+    _titled(ax, title,
+            subtitle or "Height of the ground (colour) — shading shows the hills and valleys")
+    apply_map_axes(ax, shape, cell_size)
     plt.tight_layout()
     plt.savefig(output_path)
     plt.close()
 
 def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
-                    scaling="linear", hillshade_elev=None, subtitle=None):
+                    scaling="linear", hillshade_elev=None, subtitle=None, cell_size=None):
     """Render an erosion/deposition difference map.
 
     scaling="linear" keeps the original symmetric RdBu scale. scaling="symlog"
@@ -143,11 +156,10 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
         im = ax.imshow(data.reshape(shape), cmap='RdBu', vmin=vmin, vmax=vmax,
                        alpha=overlay_alpha)
 
-    fig.colorbar(im, ax=ax, label='Elevation Change (m)')
+    fig.colorbar(im, ax=ax, label='Change in ground height (m)  —  red: lowered, blue: raised')
 
-    _titled(ax, title, subtitle)
-    ax.set_xlabel("Easting (columns)", fontsize=12)
-    ax.set_ylabel("Northing (rows)", fontsize=12)
+    _titled(ax, title, subtitle or DIFF_SUBTITLE)
+    apply_map_axes(ax, shape, cell_size)
 
     plt.tight_layout()
     plt.savefig(output_path)
@@ -156,45 +168,131 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
     return max_abs
 
 
+# Five change classes, most-eroded first. Colours differ in lightness as well
+# as hue (dark red -> light red -> grey -> light blue -> dark blue), so the
+# classes stay distinguishable for colour-blind readers and in greyscale.
+CHANGE_CLASSES = (
+    (-2, "Strong erosion", "#b2182b"),
+    (-1, "Erosion", "#f4a582"),
+    (0, "Stable", "#e0e0e0"),
+    (1, "Deposition", "#92c5de"),
+    (2, "Strong deposition", "#2166ac"),
+)
+
+
+def _fmt_m(v):
+    v = abs(float(v))
+    if v >= 10:
+        return f"{v:.0f}"
+    if v >= 1:
+        return f"{v:.1f}"
+    return f"{v:.2f}"
+
+
+def classify_change(data, stable=None, strong_erosion=None, strong_deposition=None,
+                    stable_floor=0.05):
+    """Sort each cell's elevation change (m) into five classes:
+    -2 strong erosion, -1 erosion, 0 stable, +1 deposition, +2 strong deposition
+    (NaN stays NaN).
+
+    Thresholds are in metres. Any not given are derived from this run's own
+    change so the map works for any landscape size or relief:
+
+    - stable: changes smaller than this count as "basically unchanged" --
+      10% of the 99th-percentile absolute change, but never below
+      ``stable_floor`` (5 cm). This keeps the thin, near-uniform soil
+      stripping on hillslopes from painting the whole map as eroded.
+    - strong_erosion / strong_deposition: half of the 99th-percentile
+      erosion (resp. deposition) depth, and at least twice ``stable``, so
+      "strong" always marks the run's real hotspots.
+
+    Returns (classes, info) where info holds the thresholds used and each
+    class's share of the valid area (fractions 0-1).
+    """
+    arr = np.asarray(data, dtype=float)
+    valid = arr[np.isfinite(arr)]
+
+    if stable is None:
+        p99 = float(np.percentile(np.abs(valid), 99)) if valid.size else 0.0
+        stable = max(stable_floor, 0.1 * p99)
+    stable = float(stable)
+
+    def _strong(mags):
+        if mags.size == 0:
+            return 2.0 * stable
+        return max(2.0 * stable, 0.5 * float(np.percentile(mags, 99)))
+
+    if strong_erosion is None:
+        strong_erosion = _strong(-valid[valid < -stable])
+    if strong_deposition is None:
+        strong_deposition = _strong(valid[valid > stable])
+
+    cls = np.zeros_like(arr)
+    cls[arr < -stable] = -1
+    cls[arr < -strong_erosion] = -2
+    cls[arr > stable] = 1
+    cls[arr > strong_deposition] = 2
+    cls[~np.isfinite(arr)] = np.nan
+
+    n = max(int(np.isfinite(cls).sum()), 1)
+    fractions = {int(code): float(np.sum(cls == code)) / n for code, _, _ in CHANGE_CLASSES}
+    info = {
+        "stable": stable,
+        "strong_erosion": float(strong_erosion),
+        "strong_deposition": float(strong_deposition),
+        "fractions": fractions,
+    }
+    return cls, info
+
+
+def change_class_labels(info):
+    """Legend text for each class code, with its range in metres and its
+    share of the area, e.g. "Strong erosion (lowered > 30 m) - 8% of area"."""
+    s, se, sd = info["stable"], info["strong_erosion"], info["strong_deposition"]
+    ranges = {
+        -2: f"lowered more than {_fmt_m(se)} m",
+        -1: f"lowered {_fmt_m(s)}–{_fmt_m(se)} m",
+        0: f"changed less than {_fmt_m(s)} m",
+        1: f"raised {_fmt_m(s)}–{_fmt_m(sd)} m",
+        2: f"raised more than {_fmt_m(sd)} m",
+    }
+    out = {}
+    for code, name, _ in CHANGE_CLASSES:
+        pct = 100.0 * info["fractions"].get(code, 0.0)
+        pct_txt = f"{pct:.0f}%" if pct >= 1 or pct == 0 else "<1%"
+        out[code] = f"{name} ({ranges[code]}) — {pct_txt} of area"
+    return out
+
+
 def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
                                  uplift_removed=False, hillshade_elev=None,
-                                 reference_tif=None):
-    """Render a categorical map: erosion vs. no-change vs. deposition.
+                                 reference_tif=None, cell_size=None):
+    """Render a five-class change map: strong erosion / erosion / stable /
+    deposition / strong deposition (see classify_change for the thresholds).
 
-    Magnitude is ignored, so this answers "where is material leaving vs.
-    arriving" regardless of how lopsided the magnitudes are.
+    `threshold` optionally fixes the "stable" band in metres; by default it
+    is derived from the run's own change.
 
-    If hillshade_elev (the corresponding terrain) is supplied, the categories
-    are drawn semi-transparently over a shaded-relief underlay, same as
-    plot_difference, so the pattern is read in its topographic context.
+    If hillshade_elev (the corresponding terrain) is supplied, the classes
+    are drawn over a shaded-relief underlay; the "stable" class is kept
+    nearly transparent so the terrain shows through where nothing happened
+    and the eye goes to the classes that changed.
 
     If reference_tif (the original input DEM, for georeferencing) is
-    supplied, the categorical (-1/0/+1) array is also saved as a GeoTIFF
-    alongside the PNG (same basename, .tif extension), for use in GIS
-    software.
+    supplied, the class codes (-2..+2) are also saved as a GeoTIFF alongside
+    the PNG (same basename, .tif extension), for use in GIS software.
+
+    Returns (output_path, info) with info from classify_change.
     """
     arr = data.reshape(shape).astype(float)
-
-    if threshold is None:
-        valid = arr[~np.isnan(arr)]
-        # Treat changes below ~1% of the typical signal as "no change".
-        if valid.size > 0:
-            threshold = max(float(np.nanpercentile(np.abs(valid), 99)) / 100.0, 1e-9)
-        else:
-            threshold = 1e-9
-
-    # -1 = erosion, 0 = no change, +1 = deposition
-    cat = np.zeros_like(arr)
-    cat[arr < -threshold] = -1
-    cat[arr > threshold] = 1
-    cat[np.isnan(arr)] = np.nan
+    cls, info = classify_change(arr, stable=threshold)
 
     if reference_tif is not None:
         import os
         tif_path = os.path.splitext(output_path)[0] + ".tif"
-        save_geotiff(tif_path, cat, reference_tif)
+        save_geotiff(tif_path, cls, reference_tif)
 
-    fig, ax = plt.subplots(figsize=(12, 8))
+    fig, ax = plt.subplots(figsize=(13, 8))
 
     draped = hillshade_elev is not None
     if draped:
@@ -203,39 +301,34 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
         hs = ls.hillshade(np.nan_to_num(z, nan=np.nanmin(z)), vert_exag=2.0)
         ax.imshow(hs, cmap="gray")
 
-    cmap = ListedColormap(["#b2182b", "#f0f0f0", "#2166ac"])  # erosion / none / deposition
-    cmap.set_bad(alpha=0.0 if draped else 1.0, color="white")
-    norm = BoundaryNorm([-1.5, -0.5, 0.5, 1.5], cmap.N)
-
-    # nearest: this is a discrete 3-category field, so any resampling that
-    # blends neighbouring pixels (matplotlib's default) would paint colors
-    # that don't correspond to any real category -- e.g. erosion-red bleeding
-    # toward white. nearest keeps every displayed pixel a real category.
-    # Semi-transparent (uniformly, all 3 categories) when draped over
-    # hillshade, same overlay_alpha convention as plot_difference, so relief
-    # shows through beneath the category color.
-    ax.imshow(cat, cmap=cmap, norm=norm, interpolation='nearest',
-              alpha=0.6 if draped else 1.0)
-
-    erosion_cells = int(np.sum(cat == -1))
-    deposition_cells = int(np.sum(cat == 1))
+    # Build the RGBA image directly so each class can have its own opacity
+    # (stable nearly see-through, changed classes strong). Nearest-neighbour
+    # display keeps every pixel a real class (no blended in-between colours).
+    from matplotlib.colors import to_rgba
+    rgba = np.zeros(shape + (4,), dtype=float)
+    for code, _, colour in CHANGE_CLASSES:
+        sel = cls == code
+        r, g, b, _a = to_rgba(colour)
+        alpha = (0.15 if code == 0 else 0.8) if draped else 1.0
+        rgba[sel] = (r, g, b, alpha)
+    ax.imshow(rgba, interpolation="nearest")
 
     from matplotlib.patches import Patch
-    legend = [
-        Patch(facecolor="#b2182b", label=f"Erosion ({erosion_cells} cells)"),
-        Patch(facecolor="#f0f0f0", edgecolor="#cccccc", label="No change"),
-        Patch(facecolor="#2166ac", label=f"Deposition ({deposition_cells} cells)"),
-    ]
-    ax.legend(handles=legend, loc="upper right", framealpha=0.9)
+    labels = change_class_labels(info)
+    legend = [Patch(facecolor=colour, edgecolor="#999999", label=labels[code])
+              for code, _, colour in CHANGE_CLASSES]
+    ax.legend(handles=legend, loc="upper left", bbox_to_anchor=(1.02, 1.0),
+              framealpha=0.95, fontsize=9.5, title="How much the ground changed",
+              title_fontsize=10)
 
     _titled(ax, "Erosion / Deposition Map",
-            "Where material left vs arrived (magnitude ignored)"
-            + (" — uplift removed" if uplift_removed else ""))
-    ax.set_xlabel("Easting (columns)", fontsize=12)
-    ax.set_ylabel("Northing (rows)", fontsize=12)
+            "Where the ground was lowered (red) or raised (blue), grouped by how much"
+            + (" — tectonic uplift removed" if uplift_removed else ""))
+    apply_map_axes(ax, shape, cell_size)
 
     plt.tight_layout()
-    plt.savefig(output_path)
+    # bbox_inches="tight" keeps the outside-the-map legend from being clipped.
+    plt.savefig(output_path, bbox_inches="tight")
     plt.close()
 
-    return output_path
+    return output_path, info

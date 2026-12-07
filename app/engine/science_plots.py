@@ -17,6 +17,8 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import LightSource
 from scipy import ndimage
 
+from app.engine.map_axes import apply_map_axes
+
 
 def _hillshade_underlay(ax, elevation, shape):
     """Draw a grayscale shaded-relief underlay of `elevation` on `ax`, same
@@ -77,14 +79,14 @@ def plot_sediment_flux(snapshots, times, cell_area, output_path, uplift_removed=
             net.append(float(np.sum(a) * cell_area))
 
         fig, ax = plt.subplots(figsize=(10, 6))
-        ax.plot(times, deposited, label="Deposited volume", color="#2166ac", lw=2)
-        ax.plot(times, eroded, label="Eroded volume", color="#b2182b", lw=2)
-        ax.plot(times, net, label="Net change", color="#000000", lw=1.5, ls="--")
+        ax.plot(times, deposited, label="Material laid down (deposited)", color="#2166ac", lw=2)
+        ax.plot(times, eroded, label="Material removed (eroded)", color="#b2182b", lw=2)
+        ax.plot(times, net, label="Net change (laid down − removed)", color="#000000", lw=1.5, ls="--")
         ax.axhline(0, color="#999999", lw=0.8)
-        ax.set_xlabel("Simulation time")
+        ax.set_xlabel("Years since the start")
         ax.set_ylabel("Volume (m³)")
         _titled(ax, "Sediment Budget Over Time",
-                "Cumulative eroded / deposited / net volume"
+                "Total volume of material removed and laid down since the start"
                 + (" — tectonic uplift removed" if uplift_removed else ""))
         ax.legend()
         ax.grid(alpha=0.3)
@@ -246,11 +248,11 @@ def plot_drainage_network(grid, output_path, channel_percentile=98.0, reference_
         cmap = plt.get_cmap("cubehelix_r").copy()
         cmap.set_bad(alpha=0.0)  # let the hillshade underlay show through off-channel
         im = ax.imshow(logarea, cmap=cmap)
-        fig.colorbar(im, ax=ax, label="log₁₀ drainage area (m²)")
+        fig.colorbar(im, ax=ax, label="Upstream area draining here, log₁₀(m²) — darker = bigger stream")
         _titled(ax, "Drainage Network",
-                f"log₁₀(drainage area) — channel cells only (top {100 - channel_percentile:g}% by area)")
-        ax.set_xlabel("Easting (columns)")
-        ax.set_ylabel("Northing (rows)")
+                "Where water gathers into streams and rivers at the end of the run "
+                f"(top {100 - channel_percentile:g}% of cells by upstream area)")
+        apply_map_axes(ax, grid.shape, (float(grid.dx), float(grid.dy)))
         plt.tight_layout()
         plt.savefig(output_path)
         plt.close()
@@ -311,7 +313,7 @@ def _detect_change_events(snapshots, times, shape, threshold):
 
 def plot_change_events_map(snapshots, times, shape, output_path,
                            input_tiff=None, change_threshold=0.01, uplift_removed=False,
-                           elevation=None):
+                           elevation=None, cell_size=None):
     """Static map of cumulative erosion/deposition with the *first* and *biggest*
     elevation-change events marked. Annotates each with when it happened, the
     change magnitude, and its location (easting/northing if the input GeoTIFF is
@@ -380,7 +382,7 @@ def plot_change_events_map(snapshots, times, shape, output_path,
             _hillshade_underlay(ax, elevation, shape)
         im = ax.imshow(final, cmap="RdBu", vmin=-scale, vmax=scale,
                        alpha=0.6 if draped else 1.0)
-        fig.colorbar(im, ax=ax, label="Cumulative change (m)")
+        fig.colorbar(im, ax=ax, label="Change in ground height (m)  —  red: lowered, blue: raised")
 
         # First change (cyan circle) and biggest change (gold star). No inline
         # text labels on the map itself -- the legend below (outside the map)
@@ -404,10 +406,9 @@ def plot_change_events_map(snapshots, times, shape, output_path,
 
         crs_note = f"   (coords in {crs_label})" if crs_label else ""
         _titled(ax, "Onset and Peak of Landscape Change",
-                "Cumulative erosion/deposition, first & biggest change marked"
-                + (" — uplift removed" if uplift_removed else ""))
-        ax.set_xlabel("Easting (columns)")
-        ax.set_ylabel("Northing (rows)")
+                "Where the ground first started to change (circle) and where it changed most (star)"
+                + (" — tectonic uplift removed" if uplift_removed else ""))
+        apply_map_axes(ax, shape, cell_size)
         caption = (
             f"First change: t ≈ {first['time']:.0f} yr, "
             f"Δ {first['value']:+.2f} m ({verb(first)}) @ {location(first)}\n"
@@ -459,15 +460,283 @@ def plot_soil_thickness(grid, output_path, reference_tif=None):
         cmap = plt.get_cmap("YlOrBr").copy()
         cmap.set_bad(alpha=0.0)
         im = ax.imshow(depth, cmap=cmap, vmin=0, vmax=vmax, alpha=0.75)
-        fig.colorbar(im, ax=ax, label="Soil / alluvium thickness (m)")
+        fig.colorbar(im, ax=ax, label="Thickness of loose soil / sediment (m)")
         _titled(ax, "Soil / Alluvium Thickness",
-                "Mobile sediment stored above bedrock (m), after simulation")
-        ax.set_xlabel("Easting (columns)")
-        ax.set_ylabel("Northing (rows)")
+                "How much loose soil and sediment covers the bedrock at the end of the run")
+        apply_map_axes(ax, grid.shape, (float(grid.dx), float(grid.dy)))
         plt.tight_layout()
         plt.savefig(output_path)
         plt.close()
         return output_path
     except Exception as e:
         print(f"Soil thickness plot failed: {e}")
+        return None
+
+
+# -----------------------------------------------------------------------------
+# Profiles along the main flow path and across the biggest change
+# -----------------------------------------------------------------------------
+_MIN_PATH_CELLS = 10
+
+
+def _single_receivers(grid):
+    """One downstream receiver per node, even for multi-direction routers
+    (MFD/DINF store several receivers + proportions per node: take the one
+    receiving the largest share)."""
+    rec = np.asarray(grid.at_node["flow__receiver_node"])
+    if rec.ndim == 2:
+        props = grid.at_node.get("flow__receiver_proportions")
+        if props is not None:
+            pick = np.argmax(np.asarray(props), axis=1)
+        else:
+            pick = np.zeros(rec.shape[0], dtype=int)
+        rec = rec[np.arange(rec.shape[0]), pick]
+    return rec.astype(int)
+
+
+def main_flow_path(grid, valid=None):
+    """Node ids of the main flow path, from its top end down to the outlet.
+
+    The outlet is the drainage end-point (a node that is its own receiver --
+    an open boundary or a sink) collecting the largest upstream area; the
+    path is traced upstream by always stepping to the donor with the largest
+    drainage area. In a valley this follows the river; on a hillslope or a
+    small site with no river it follows the main gully / steepest route.
+    Returns an empty array if no drainage information is available.
+    """
+    if "drainage_area" not in grid.at_node or "flow__receiver_node" not in grid.at_node:
+        return np.array([], dtype=int)
+    n = grid.number_of_nodes
+    area = np.asarray(grid.at_node["drainage_area"], dtype=float)
+    rec = _single_receivers(grid)
+    nodes = np.arange(n)
+    open_ = np.asarray(grid.status_at_node) != grid.BC_NODE_IS_CLOSED
+    if valid is not None:
+        open_ &= np.asarray(valid, dtype=bool)
+
+    ends = nodes[open_ & (rec == nodes)]
+    if ends.size == 0:
+        ends = nodes[open_]
+    if ends.size == 0:
+        return np.array([], dtype=int)
+    outlet = int(ends[np.argmax(area[ends])])
+
+    # Largest-area donor of every node: assign in ascending-area order so the
+    # biggest donor is written last.
+    donors = nodes[open_ & (rec != nodes)]
+    donors = donors[np.argsort(area[donors], kind="stable")]
+    best = np.full(n, -1, dtype=int)
+    best[rec[donors]] = donors
+
+    path, seen, cur = [outlet], {outlet}, outlet
+    while best[cur] != -1 and best[cur] not in seen and len(path) < n:
+        cur = int(best[cur])
+        seen.add(cur)
+        path.append(cur)
+    return np.array(path[::-1], dtype=int)
+
+
+def _cross_section(change2d, valid2d, rec, dx, dy, candidates=None):
+    """Straight line through the cell with the largest |change|, running across
+    the local flow direction. `candidates` (bool 2D) limits which cells may be
+    picked as that centre -- used to skip the ring next to the domain edge,
+    where the outlet can carry a boundary artefact.
+    Returns (rows, cols) of sampled cells, or None."""
+    nrows, ncols = change2d.shape
+    pickable = valid2d & np.isfinite(change2d)
+    if candidates is not None:
+        pickable &= candidates
+    score = np.where(pickable, np.abs(change2d), -1.0)
+    # keep away from the outer two rows/cols (boundary effects)
+    if nrows > 6 and ncols > 6:
+        score[:2, :] = -1.0
+        score[-2:, :] = -1.0
+        score[:, :2] = -1.0
+        score[:, -2:] = -1.0
+    if score.max() <= 0:
+        return None
+    r0, c0 = np.unravel_index(int(np.argmax(score)), score.shape)
+
+    node = r0 * ncols + c0
+    rr, rc = divmod(int(rec[node]), ncols)
+    fx, fy = (rc - c0) * dx, (rr - r0) * dy
+    if fx == 0 and fy == 0:
+        fx, fy = dx, 0.0
+    norm = float(np.hypot(fx, fy))
+    px, py = -fy / norm, fx / norm  # perpendicular to flow
+
+    step = min(dx, dy)
+    half = 0.2 * max(ncols * dx, nrows * dy)
+    pts = {}
+    for sign in (-1, 1):
+        k = 0
+        while k * step <= half:
+            s = sign * k * step
+            c = int(round(c0 + s * px / dx))
+            r = int(round(r0 + s * py / dy))
+            if not (0 <= r < nrows and 0 <= c < ncols) or not valid2d[r, c]:
+                break
+            pts[s] = (r, c)
+            k += 1
+    if len(pts) < 5:
+        return None
+    ordered = [pts[s] for s in sorted(pts)]
+    rows = np.array([p[0] for p in ordered])
+    cols = np.array([p[1] for p in ordered])
+    keep = np.ones(rows.size, dtype=bool)
+    keep[1:] = (np.diff(rows) != 0) | (np.diff(cols) != 0)  # drop repeats
+    return rows[keep], cols[keep]
+
+
+def _distance(rows, cols, dx, dy):
+    d = np.hypot(np.diff(cols) * dx, np.diff(rows) * dy)
+    return np.concatenate([[0.0], np.cumsum(d)])
+
+
+def _profile_panels(fig, gs_top, gs_bot, dist_m, z_series, labels, change, title, use_km):
+    """Height lines (top) plus a change strip (bottom) sharing one x axis."""
+    ax = fig.add_subplot(gs_top)
+    axc = fig.add_subplot(gs_bot, sharex=ax)
+    x = dist_m / 1000.0 if use_km else dist_m
+    styles = [dict(color="0.55", ls="--", lw=1.6), dict(color="#8c6d31", lw=1.3, alpha=0.9),
+              dict(color="black", lw=2.0)]
+    for z, lab, st in zip(z_series, labels, styles):
+        ax.plot(x, z, label=lab, **st)
+    z0, z1 = z_series[0], z_series[-1]
+    ax.fill_between(x, z0, z1, where=z1 < z0, color="#b2182b", alpha=0.35, lw=0, interpolate=True)
+    ax.fill_between(x, z0, z1, where=z1 > z0, color="#2166ac", alpha=0.35, lw=0, interpolate=True)
+    ax.set_ylabel("Ground height (m)")
+    ax.set_title(title, fontsize=11.5, fontweight="bold", loc="left")
+    ax.legend(fontsize=8.5, loc="best", framealpha=0.9)
+    ax.grid(alpha=0.3)
+    plt.setp(ax.get_xticklabels(), visible=False)
+
+    axc.fill_between(x, 0, change, where=change < 0, color="#b2182b", alpha=0.8, lw=0, interpolate=True)
+    axc.fill_between(x, 0, change, where=change > 0, color="#2166ac", alpha=0.8, lw=0, interpolate=True)
+    axc.axhline(0, color="0.4", lw=0.8)
+    axc.set_ylabel("Change (m)", fontsize=9)
+    axc.set_xlabel(f"Distance along the line ({'km' if use_km else 'm'})")
+    axc.grid(alpha=0.3)
+    if np.isfinite(change).any():
+        i = int(np.nanargmax(np.abs(change)))
+        v = float(change[i])
+        word = "lowered" if v < 0 else "raised"
+        axc.annotate(f"most {word}: {abs(v):.1f} m", xy=(x[i], v),
+                     xytext=(0.99, 0.08 if v < 0 else 0.85), textcoords="axes fraction",
+                     ha="right", fontsize=9,
+                     arrowprops=dict(arrowstyle="->", color="0.3", lw=0.8))
+
+
+def plot_change_profiles(grid, terrain_snapshots, times, output_path,
+                         change=None, uplift_removed=False):
+    """Two ground-height profiles at the start, halfway point and end of the
+    run, with a small change strip under each, plus a locator map:
+
+    1. along the main flow path (see main_flow_path) -- top end to outlet;
+    2. a straight cross-section through the cell that changed most, across
+       the local flow direction.
+
+    If the flow path is too short to be meaningful (very flat or tiny
+    domain) only the cross-section is drawn, with a note saying why.
+
+    terrain_snapshots: list of 1D elevation arrays (NaN outside the domain).
+    change: optional 1D change array to rank "changed most" (defaults to
+    final - initial; pass the uplift-removed change when tectonics ran).
+    Needs a routed drainage network on the final terrain (refresh_drainage).
+    """
+    try:
+        import matplotlib.gridspec as gridspec
+
+        if not terrain_snapshots or "flow__receiver_node" not in grid.at_node:
+            print("Profile plot skipped: no snapshots or no flow routing.")
+            return None
+
+        shape = grid.shape
+        nrows, ncols = shape
+        dx, dy = float(grid.dx), float(grid.dy)
+        z0 = np.asarray(terrain_snapshots[0], dtype=float)
+        zm = np.asarray(terrain_snapshots[len(terrain_snapshots) // 2], dtype=float)
+        z1 = np.asarray(terrain_snapshots[-1], dtype=float)
+        t_mid, t_end = float(times[len(times) // 2]), float(times[-1])
+        chg = np.asarray(change, dtype=float) if change is not None else (z1 - z0)
+
+        valid = np.isfinite(z0) & np.isfinite(z1) & (
+            np.asarray(grid.status_at_node) != grid.BC_NODE_IS_CLOSED)
+        path = main_flow_path(grid, valid=valid)
+        path_ok = path.size >= _MIN_PATH_CELLS
+
+        edge = np.array(grid.status_at_node != grid.BC_NODE_IS_CORE).reshape(shape)
+        edge_ring = _dilate_mask(_dilate_mask(edge))
+        cross = _cross_section(chg.reshape(shape), valid.reshape(shape),
+                               _single_receivers(grid), dx, dy, candidates=~edge_ring)
+        if not path_ok and cross is None:
+            print("Profile plot skipped: no usable flow path or cross-section.")
+            return None
+
+        use_km = max(ncols * dx, nrows * dy) >= 2000.0
+        labels = ["Start (year 0)", f"Halfway (year {t_mid:.0f})", f"End (year {t_end:.0f})"]
+
+        fig = plt.figure(figsize=(15, 9))
+        outer = gridspec.GridSpec(1, 2, width_ratios=[1.0, 1.35], wspace=0.22, figure=fig)
+        # rows: profile 1, its change strip, spacer, profile 2, its change strip
+        right = gridspec.GridSpecFromSubplotSpec(5, 1, subplot_spec=outer[1],
+                                                 height_ratios=[3, 1.1, 0.75, 3, 1.1], hspace=0.12)
+
+        # Locator map
+        ax_map = fig.add_subplot(outer[0])
+        _hillshade_underlay(ax_map, z1, shape)
+        if path_ok:
+            pr, pc = np.divmod(path, ncols)
+            ax_map.plot(pc, pr, color="#1f77b4", lw=2.6, label="Main flow path")
+            ax_map.annotate("Start", (pc[0], pr[0]), color="#1f77b4", fontsize=10, fontweight="bold",
+                            xytext=(4, 4), textcoords="offset points")
+            ax_map.annotate("Outlet", (pc[-1], pr[-1]), color="#1f77b4", fontsize=10, fontweight="bold",
+                            xytext=(4, -12), textcoords="offset points")
+        if cross is not None:
+            cr, cc = cross
+            ax_map.plot(cc, cr, color="#ff7f0e", lw=2.6, label="Cross-section")
+            ax_map.annotate("C", (cc[0], cr[0]), color="#ff7f0e", fontsize=11, fontweight="bold",
+                            xytext=(4, 4), textcoords="offset points")
+            ax_map.annotate("D", (cc[-1], cr[-1]), color="#ff7f0e", fontsize=11, fontweight="bold",
+                            xytext=(4, 4), textcoords="offset points")
+        ax_map.legend(loc="upper right", fontsize=9, framealpha=0.9)
+        ax_map.set_title("Where the profiles are", fontsize=11.5, fontweight="bold", loc="left")
+        apply_map_axes(ax_map, shape, (dx, dy))
+
+        # Profile 1: main flow path
+        if path_ok:
+            _profile_panels(fig, right[0], right[1], _distance(pr, pc, dx, dy),
+                            [z0[path], zm[path], z1[path]], labels, chg[path],
+                            "Along the main flow path (Start → Outlet)", use_km)
+        else:
+            ax_note = fig.add_subplot(right[0:2])
+            ax_note.axis("off")
+            ax_note.text(0.5, 0.5, "No clear main flow path here (the land is too flat or the\n"
+                         "area too small) — see the cross-section below.",
+                         ha="center", va="center", fontsize=11, color="0.35")
+
+        # Profile 2: cross-section through the biggest change
+        if cross is not None:
+            node_ids = cr * ncols + cc
+            _profile_panels(fig, right[3], right[4], _distance(cr, cc, dx, dy),
+                            [z0[node_ids], zm[node_ids], z1[node_ids]], labels, chg[node_ids],
+                            "Across the spot that changed most (C → D)", use_km)
+        else:
+            ax_note = fig.add_subplot(right[3:5])
+            ax_note.axis("off")
+            ax_note.text(0.5, 0.5, "No cross-section available.", ha="center", va="center",
+                         fontsize=11, color="0.35")
+
+        fig.suptitle("Profiles: How Much the Ground Changed", fontsize=14, fontweight="bold", y=0.985)
+        fig.text(0.5, 0.945,
+                 "Ground height along two lines at the start, halfway and end of the run. "
+                 "Red = ground lowered (eroded), blue = ground raised (deposited)"
+                 + (" — tectonic uplift removed from the change" if uplift_removed else ""),
+                 ha="center", fontsize=9.5, color="0.40", style="italic")
+        fig.subplots_adjust(left=0.05, right=0.98, top=0.9, bottom=0.07)
+        plt.savefig(output_path)
+        plt.close()
+        return output_path
+    except Exception as e:
+        print(f"Profile plot failed: {e}")
         return None
