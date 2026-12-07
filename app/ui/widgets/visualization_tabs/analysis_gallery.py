@@ -54,7 +54,7 @@ class AnalysisGalleryWidget(QWidget):
         # the title they browse, rather than floating in a generic toolbar,
         # so their effect (moving to the previous/next plot) is obvious.
         nav_bar = QHBoxLayout()
-        self.btn_prev = QPushButton("◀ Previous")
+        self.btn_prev = QPushButton("← Previous")
         self.btn_prev.setToolTip("Previous plot (Left arrow key)")
         self.btn_prev.clicked.connect(self.show_prev)
         nav_bar.addWidget(self.btn_prev)
@@ -64,7 +64,7 @@ class AnalysisGalleryWidget(QWidget):
         self.lbl_title.setStyleSheet("font-size: 15px; font-weight: bold;")
         nav_bar.addWidget(self.lbl_title, stretch=1)
 
-        self.btn_next = QPushButton("Next ▶")
+        self.btn_next = QPushButton("Next →")
         self.btn_next.setToolTip("Next plot (Right arrow key)")
         self.btn_next.clicked.connect(self.show_next)
         nav_bar.addWidget(self.btn_next)
