@@ -3,6 +3,12 @@ import rasterio
 import numpy as np
 import os
 
+from app.core.constants import SimulationDefaults
+from app.core.logging.manager import LogManager
+from app.engine.io import symmetric_limit
+
+logger = LogManager.get_logger("engine")
+
 
 # Earth-tone elevation colorscale (green lowland -> olive -> brown -> pale tan
 # highland), the same palette as the 2D shaded-relief terrain plots
@@ -126,16 +132,16 @@ def diagnose_space_regime(z_diff):
         label = "→ Net sediment export dominates domain"
         regime_label = (regime_label + "\n" + label).strip() if regime_label else label
 
-    print("\n--- SPACE REGIME DIAGNOSTIC ---")
-    print(f"Deposition cells: {pos}")
-    print(f"Erosion cells: {neg}")
-    print(f"Max deposition: {max_pos:.4f} m")
-    print(f"Max erosion: {min_neg:.4f} m")
-    print(f"Absolute max elevation change: {abs_max:.4f} m")
-    print(f"Net sediment change: {net:.4f}")
-    if regime_label:
-        print(regime_label)
-    print("--------------------------------\n")
+    logger.info("--- SPACE REGIME DIAGNOSTIC ---")
+    logger.info(f"Deposition cells: {pos}")
+    logger.info(f"Erosion cells: {neg}")
+    logger.info(f"Max deposition: {max_pos:.4f} m")
+    logger.info(f"Max erosion: {min_neg:.4f} m")
+    logger.info(f"Absolute max elevation change: {abs_max:.4f} m")
+    logger.info(f"Net sediment change: {net:.4f}")
+    for line in regime_label.splitlines():
+        logger.info(line)
+    logger.info("--------------------------------")
 
     return {
         "abs_max_change": abs_max,
@@ -186,10 +192,8 @@ def read_and_downsample(path, max_dim=400):
             data = data.astype(float)
             data[data == src.nodata] = np.nan
 
-        if data.shape[0] > max_dim or data.shape[1] > max_dim:
-            step_x = max(1, data.shape[0] // max_dim)
-            step_y = max(1, data.shape[1] // max_dim)
-            data = data[::step_x, ::step_y]
+        step_r, step_c = _downsample_steps(data.shape, max_dim)
+        data = data[::step_r, ::step_c]
 
     return data
 
@@ -212,11 +216,11 @@ def generate_3d_comparison_html(
         z_final = read_and_downsample(output_tiff)
 
         if z_input is None or z_final is None:
-            print("Error: Could not read input or output GeoTIFFs.")
+            logger.error("3D view: could not read the input or output GeoTIFF.")
             return False
 
         if z_input.shape != z_final.shape:
-            print("Warning: Shape mismatch, trimming.")
+            logger.warning("3D view: input and output shapes differ; trimming to the overlap.")
             min_x = min(z_input.shape[0], z_final.shape[0])
             min_y = min(z_input.shape[1], z_final.shape[1])
             z_input = z_input[:min_x, :min_y]
@@ -255,10 +259,7 @@ def generate_3d_comparison_html(
         # -----------------------------
         # Robust scaling
         # -----------------------------
-        scale = np.nanpercentile(np.abs(z_diff), 99)
-
-        if np.isnan(scale) or scale == 0:
-            scale = 1.0
+        scale = symmetric_limit(z_diff)
 
         if vmin is not None and vmax is not None:
             cmin = vmin
@@ -334,8 +335,8 @@ def generate_3d_comparison_html(
                 if _xa:
                     _x3d = _xa
                     _y3d = dict(_ya, autorange='reversed')
-            except Exception:
-                pass
+            except (OSError, rasterio.errors.RasterioError, ValueError, ZeroDivisionError) as e:
+                logger.warning(f"3D view: keeping grid column/row axes ({e}).")
 
         # Pin the shared z-axis to the true elevation range (union of input and
         # final, computed above) so the 3D scale matches the 2D maps exactly,
@@ -353,12 +354,12 @@ def generate_3d_comparison_html(
             "in":   "Terrain at the start of the run — colour shows ground height (m)",
             "diff": _diff_caption,
         }
-        def _titled(cap):
+        def _title_html(cap):
             return ("<b>3D Terrain</b><br>"
                     "<span style='font-size:13px;color:gray'>" + cap + "</span>")
 
         fig.update_layout(
-            title=dict(text=_titled(_caps["diff"] if is_diff_mode else _caps["out"]),
+            title=dict(text=_title_html(_caps["diff"] if is_diff_mode else _caps["out"]),
                        x=0.5, xanchor="center", y=0.97, yanchor="top"),
             autosize=True,
             # Trim margins and let the scene fill the whole container so the
@@ -389,17 +390,17 @@ def generate_3d_comparison_html(
                     direction="left",
                     buttons=[
                         dict(args=[{"visible": [False, True, False]},
-                                   {"title.text": _titled(_caps["in"])}],
+                                   {"title.text": _title_html(_caps["in"])}],
                              label="Input Elevation",
                              method="update"),
 
                         dict(args=[{"visible": [True, False, False]},
-                                   {"title.text": _titled(_caps["out"])}],
+                                   {"title.text": _title_html(_caps["out"])}],
                              label="Output Elevation",
                              method="update"),
 
                         dict(args=[{"visible": [False, False, True]},
-                                   {"title.text": _titled(_caps["diff"])}],
+                                   {"title.text": _title_html(_caps["diff"])}],
                              label="Difference Map",
                              method="update")
                     ],
@@ -420,7 +421,7 @@ def generate_3d_comparison_html(
         return scale
 
     except Exception as e:
-        print(f"Error: {e}")
+        logger.error(f"3D view generation failed: {e}", exc_info=True)
         return False
 
 
@@ -447,16 +448,14 @@ def _hillshade_data_uri(elevation, shape, target_shape):
     import io
     import base64
     import matplotlib.pyplot as plt
-    from matplotlib.colors import LightSource
+    from app.engine.map_axes import hillshade
 
     z = np.asarray(elevation, dtype=float).reshape(shape)
     sx = max(1, shape[0] // target_shape[0])
     sy = max(1, shape[1] // target_shape[1])
     z = z[::sx, ::sy][:target_shape[0], :target_shape[1]]
 
-    ls = LightSource(azdeg=315, altdeg=45)
-    hs = ls.hillshade(np.nan_to_num(z, nan=np.nanmin(z) if np.isfinite(z).any() else 0.0),
-                       vert_exag=2.0)
+    hs = hillshade(z)
 
     buf = io.BytesIO()
     plt.imsave(buf, hs, cmap="gray", format="png")
@@ -484,30 +483,22 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
     """
     try:
         if not snapshots or not times or len(snapshots) != len(times):
-            print("Timeline: no snapshots to render.")
+            logger.warning("Timeline: no snapshots to render.")
             return False
         if elevation is not None and len(elevation) != len(snapshots):
-            print("Timeline: elevation snapshots length mismatch, skipping hillshade.")
+            logger.warning("Timeline: elevation snapshots length mismatch, skipping hillshade.")
             elevation = None
 
-        frames_data = []
-        for snap in snapshots:
-            arr = np.asarray(snap, dtype=float).reshape(shape)
-            # Downsample large grids so the HTML stays light.
-            if arr.shape[0] > max_dim or arr.shape[1] > max_dim:
-                sx = max(1, arr.shape[0] // max_dim)
-                sy = max(1, arr.shape[1] // max_dim)
-                arr = arr[::sx, ::sy]
-            frames_data.append(arr)
+        # Downsample large grids so the HTML stays light.
+        sr, sc = _downsample_steps(shape, max_dim)
+        frames_data = [np.asarray(snap, dtype=float).reshape(shape)[::sr, ::sc]
+                       for snap in snapshots]
 
         # Symmetric scale across the whole run so colors are comparable frame-to-frame.
         if vmin is not None and vmax is not None:
             cmin, cmax = vmin, vmax
         else:
-            all_vals = np.concatenate([f[~np.isnan(f)].ravel() for f in frames_data])
-            scale = float(np.nanpercentile(np.abs(all_vals), 99)) if all_vals.size else 1.0
-            if np.isnan(scale) or scale == 0:
-                scale = 1.0
+            scale = symmetric_limit(np.concatenate([f[np.isfinite(f)] for f in frames_data]))
             cmin, cmax = -scale, scale
 
         target_shape = frames_data[0].shape
@@ -522,8 +513,8 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
             try:
                 hillshade_uris = [_hillshade_data_uri(elev, shape, target_shape)
                                   for elev in elevation]
-            except Exception as e:
-                print(f"Timeline hillshade skipped: {e}")
+            except Exception as e:  # the timeline still works without a backdrop
+                logger.warning(f"Timeline hillshade skipped: {e}")
                 hillshade_uris = None
 
         heatmap_opacity = 0.6 if hillshade_uris else 1.0
@@ -628,7 +619,7 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
         return max(abs(cmin), abs(cmax))
 
     except Exception as e:
-        print(f"Error generating sediment timeline: {e}")
+        logger.error(f"Error generating sediment timeline: {e}", exc_info=True)
         return False
 
 
@@ -654,18 +645,13 @@ def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, ma
     """
     try:
         if not snapshots or not times or len(snapshots) != len(times):
-            print("Terrain timeline: no snapshots to render.")
+            logger.warning("Terrain timeline: no snapshots to render.")
             return False
 
-        frames_data = []
-        for snap in snapshots:
-            arr = np.asarray(snap, dtype=float).reshape(shape)
-            # Downsample large grids so the HTML stays light.
-            if arr.shape[0] > max_dim or arr.shape[1] > max_dim:
-                sx = max(1, arr.shape[0] // max_dim)
-                sy = max(1, arr.shape[1] // max_dim)
-                arr = arr[::sx, ::sy]
-            frames_data.append(arr)
+        # Downsample large grids so the HTML stays light.
+        sr, sc = _downsample_steps(shape, max_dim)
+        frames_data = [np.asarray(snap, dtype=float).reshape(shape)[::sr, ::sc]
+                       for snap in snapshots]
 
         # Shared elevation range across the whole run so colors are
         # comparable frame-to-frame (same reasoning as the sediment
@@ -691,8 +677,8 @@ def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, ma
         try:
             hillshade_uris = [_hillshade_data_uri(arr, target_shape, target_shape)
                               for arr in frames_data]
-        except Exception as e:
-            print(f"Terrain timeline hillshade skipped: {e}")
+        except Exception as e:  # the timeline still works without a backdrop
+            logger.warning(f"Terrain timeline hillshade skipped: {e}")
             hillshade_uris = None
 
         heatmap_opacity = 0.6 if hillshade_uris else 1.0
@@ -790,7 +776,7 @@ def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, ma
         return True
 
     except Exception as e:
-        print(f"Error generating terrain timeline: {e}")
+        logger.error(f"Error generating terrain timeline: {e}", exc_info=True)
         return False
 
 
@@ -823,16 +809,16 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
     """
     try:
         if not snapshots or not times or len(snapshots) != len(times):
-            print("Feature timeline: no snapshots to render.")
+            logger.warning("Feature timeline: no snapshots to render.")
             return False
         if mask is None:
-            print("Feature timeline: no mask to crop to.")
+            logger.warning("Feature timeline: no mask to crop to.")
             return False
 
         mask2d = np.asarray(mask, dtype=bool).reshape(shape)
         rows, cols = np.where(mask2d)
         if rows.size == 0:
-            print("Feature timeline: mask is empty.")
+            logger.warning("Feature timeline: mask is empty.")
             return False
 
         r0 = max(0, int(rows.min()) - pad)
@@ -843,7 +829,7 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
         mask_crop = mask2d[r0:r1, c0:c1]
 
         if elevation is not None and len(elevation) != len(snapshots):
-            print("Feature timeline: elevation snapshots length mismatch, skipping hillshade.")
+            logger.warning("Feature timeline: elevation snapshots length mismatch, skipping hillshade.")
             elevation = None
 
         frames_data = []
@@ -854,10 +840,7 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
 
         # Symmetric scale from the feature's own change range (not diluted by
         # the rest of the grid), so small features still show visible color.
-        masked_vals = np.concatenate([f[~np.isnan(f)].ravel() for f in frames_data])
-        scale = float(np.nanpercentile(np.abs(masked_vals), 99)) if masked_vals.size else 1.0
-        if not np.isfinite(scale) or scale == 0:
-            scale = 1.0
+        scale = symmetric_limit(np.concatenate([f[np.isfinite(f)] for f in frames_data]))
         cmin, cmax = -scale, scale
 
         target_shape = mask_crop.shape
@@ -871,8 +854,8 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
                                         target_shape, target_shape)
                     for elev in elevation
                 ]
-            except Exception as e:
-                print(f"Feature timeline hillshade skipped: {e}")
+            except Exception as e:  # the timeline still works without a backdrop
+                logger.warning(f"Feature timeline hillshade skipped: {e}")
                 hillshade_uris = None
 
         heatmap_opacity = 0.75 if hillshade_uris else 1.0
@@ -883,10 +866,11 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
         # "Onset and Peak of Landscape Change" analysis plot, just scoped to
         # this feature's mask instead of the full DEM.
         from app.engine.science_plots import _detect_change_events
-        threshold = float(first_effect.get("threshold", 0.01)) if first_effect else 0.01
-        masked_full = [np.where(mask2d, np.asarray(s, dtype=float).reshape(shape), np.nan)
-                       for s in snapshots]
-        first_ev, biggest_ev = _detect_change_events(masked_full, times, shape, threshold)
+        default_threshold = SimulationDefaults.FIRST_EFFECT_THRESHOLD
+        threshold = (float(first_effect.get("threshold", default_threshold))
+                     if first_effect else default_threshold)
+        first_ev, biggest_ev = _detect_change_events(snapshots, times, shape, threshold,
+                                                     mask=mask2d)
 
         marker_traces = []
         if first_ev is not None:
@@ -1001,14 +985,30 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
         return True
 
     except Exception as e:
-        print(f"Error generating feature tracking timeline: {e}")
+        logger.error(f"Error generating feature tracking timeline: {e}", exc_info=True)
         return False
 
 
 # -----------------------------
 # 2D difference map
 # -----------------------------
+def _difference_caption(diff_tif_path):
+    """(title, subtitle) for a regenerated difference map, matching what the
+    run itself drew: diff_geomorphic.tif is the uplift-removed change; diff.tif
+    includes tectonic uplift when the run wrote a sibling uplift.tif."""
+    from app.engine.io import DIFF_SUBTITLE, DIFF_SUBTITLE_WITH_UPLIFT, GEOMORPHIC_SUBTITLE
+    if "geomorphic" in os.path.basename(diff_tif_path).lower():
+        return "Geomorphic Change", GEOMORPHIC_SUBTITLE
+    uplift_tif = os.path.join(os.path.dirname(diff_tif_path), "uplift.tif")
+    if os.path.exists(uplift_tif):
+        return "Difference Map", DIFF_SUBTITLE_WITH_UPLIFT
+    return "Difference Map", DIFF_SUBTITLE
+
+
 def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax=None, scaling="linear"):
+    """Redraw a difference map PNG from its GeoTIFF with a new colour scale
+    (vmin/vmax; None = automatic, same rule as the run) or scaling mode.
+    Returns the colour-scale half-width used, or False on failure."""
 
     from app.engine.io import plot_difference
 
@@ -1017,22 +1017,9 @@ def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax
 
     try:
         with rasterio.open(diff_tif_path) as src:
-            data = src.read(1)
-
+            data = src.read(1).astype(float)
             if src.nodata is not None:
-                data = data.astype(float)
                 data[data == src.nodata] = np.nan
-
-        if vmin is None or vmax is None:
-            valid = data[~np.isnan(data)] if np.issubdtype(data.dtype, np.floating) else data.flatten()
-            if valid.size > 0:
-                scale = float(np.nanpercentile(np.abs(valid), 99))
-                if scale == 0:
-                    scale = 0.1
-            else:
-                scale = 1.0
-            vmin = -scale
-            vmax = scale
 
         # Drape over shaded relief using the sibling final.tif terrain if present.
         hillshade_elev = None
@@ -1045,18 +1032,13 @@ def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax
                         fz[fz == fsrc.nodata] = np.nan
                 if fz.shape == data.shape:
                     hillshade_elev = fz
-            except Exception:
+            except (OSError, rasterio.errors.RasterioError) as e:
+                logger.warning(f"Difference map: drawing without hillshade ({e}).")
                 hillshade_elev = None
 
-        # Same title/subtitle style as the initial run's Initial/Final Terrain
-        # and Difference Map plots -- this path (interactive rescale/toggle in
-        # the 2D carousel) was silently regenerating the PNG with an empty
-        # title, unlike the very first version the user saw.
-        is_geomorphic = "geomorphic" in os.path.basename(diff_tif_path).lower()
-        title = "Geomorphic Change" if is_geomorphic else "Difference Map"
-        from app.engine.io import DIFF_SUBTITLE, GEOMORPHIC_SUBTITLE
+        # Same title/subtitle as the run's own Difference Map plots.
         from app.engine.map_axes import cell_size_from_tif
-        subtitle = GEOMORPHIC_SUBTITLE if is_geomorphic else DIFF_SUBTITLE
+        title, subtitle = _difference_caption(diff_tif_path)
 
         return plot_difference(
             data,
@@ -1072,5 +1054,5 @@ def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax
         )
 
     except Exception as e:
-        print(f"Error regenerating difference map: {e}")
+        logger.error(f"Error regenerating difference map: {e}", exc_info=True)
         return False

@@ -3,7 +3,10 @@ import datetime
 from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QLabel, QProgressBar
 from PyQt6.QtCore import Qt, QTimer, QElapsedTimer
 from app.core.constants import ProgressTrackerWidgetConsts, SimulationStatsKeys
+from app.core.logging.manager import LogManager
 from app.ui.themes import mark_secondary_text
+
+logger = LogManager.get_logger("ui")
 
 class ProgressTrackerWidget(QWidget):
     """
@@ -84,8 +87,8 @@ class ProgressTrackerWidget(QWidget):
             
             self.ram_readings.append(ram_mb)
             self.peak_ram = max(self.peak_ram, ram_mb)
-        except Exception:
-            pass
+        except psutil.Error as e:
+            logger.debug(f"Couldn't read RAM usage: {e}")
         
     def handle_progress_message(self, percent: int, message: str):
         """Receives updates from the worker, updates UI, and tracks logs."""
@@ -101,8 +104,8 @@ class ProgressTrackerWidget(QWidget):
         try:
             process = psutil.Process()
             self.final_ram = process.memory_info().rss / 1024 / 1024
-        except Exception:
-            pass
+        except psutil.Error as e:
+            logger.debug(f"Couldn't read final RAM usage: {e}")
 
     def get_stats_data(self) -> tuple[dict, list]:
         """Returns the fully populated stats payload and raw logs."""

@@ -19,7 +19,7 @@ class _VegetationClassDialog(QDialog):
     def __init__(self, parent=None, existing=None):
         super().__init__(parent)
         self.setWindowTitle("Vegetation Class" if existing is None else "Edit Vegetation Class")
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(360)
 
         layout = QFormLayout(self)
 
@@ -63,7 +63,8 @@ class _VegetationClassDialog(QDialog):
             self.D.setValue(existing.get('linear_diffusivity_multiplier', 1.0))
             self.runoff.setValue(existing.get('runoff_multiplier', 1.0))
 
-        self.showMaximized()
+        # A small form: open at its natural size, not maximized.
+        self.adjustSize()
 
     def values(self):
         return {

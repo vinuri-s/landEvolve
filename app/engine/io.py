@@ -1,9 +1,14 @@
+import os
+
 import rasterio
 import matplotlib.pyplot as plt
-from matplotlib.colors import SymLogNorm, ListedColormap, BoundaryNorm, LightSource, LinearSegmentedColormap, Normalize
+from matplotlib.colors import SymLogNorm, LightSource, LinearSegmentedColormap, Normalize
 import numpy as np
 
-from app.engine.map_axes import apply_map_axes
+from app.core.logging.manager import LogManager
+from app.engine.map_axes import apply_map_axes, draw_hillshade
+
+logger = LogManager.get_logger("engine")
 
 # Plain-language captions shared by the run's own plots and the 2D tab's
 # interactive regeneration (visualization.regenerate_2d_difference_map), so a
@@ -26,12 +31,26 @@ _EARTH_CMAP = LinearSegmentedColormap.from_list(
 )
 
 
-def _titled(ax, main, sub=None):
+def titled(ax, main, sub=None, fontsize=14, sub_fontsize=9.5):
     """Bold title plus a small italic caption saying what the map shows."""
-    ax.set_title(main, fontsize=14, fontweight="bold", pad=(22 if sub else 12))
+    ax.set_title(main, fontsize=fontsize, fontweight="bold", pad=(22 if sub else 12))
     if sub:
         ax.text(0.5, 1.0, sub, transform=ax.transAxes, ha="center", va="bottom",
-                fontsize=9.5, color="0.40", style="italic")
+                fontsize=sub_fontsize, color="0.40", style="italic")
+
+
+def symmetric_limit(data, percentile=99.0, default=1.0):
+    """Half-width L of a symmetric (-L, +L) colour scale for change data: the
+    given percentile of |change| over the finite cells. Falls back to
+    `default` when there are no finite cells or the change is all zero, so
+    every 2D, 3D and timeline view of the same data uses the same rule."""
+    a = np.abs(np.asarray(data, dtype=float))
+    a = a[np.isfinite(a)]
+    if a.size == 0:
+        return float(default)
+    limit = float(np.percentile(a, percentile))
+    return limit if np.isfinite(limit) and limit > 0 else float(default)
+
 
 def save_geotiff(filename, data, reference_tif):
     """Save a 2D numpy array as a GeoTIFF using spatial metadata from an input DEM."""
@@ -52,7 +71,7 @@ def save_geotiff(filename, data, reference_tif):
         with rasterio.open(filename, "w", **profile) as dst:
             dst.write(data_2d, 1)
     except Exception as e:
-        print(f"Error saving GeoTIFF {filename}: {e}")
+        logger.error(f"Error saving GeoTIFF {filename}: {e}", exc_info=True)
 
 def plot_topography(data, shape, title, output_path, cmap=None, vmin=None, vmax=None,
                     cell_size=None, subtitle=None):
@@ -102,7 +121,7 @@ def plot_topography(data, shape, title, output_path, cmap=None, vmin=None, vmax=
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=Normalize(vmin=vmin, vmax=vmax))
     fig.colorbar(sm, ax=ax, label='Elevation (m)')
 
-    _titled(ax, title,
+    titled(ax, title,
             subtitle or "Height of the ground (colour) — shading shows the hills and valleys")
     apply_map_axes(ax, shape, cell_size)
     plt.tight_layout()
@@ -124,13 +143,7 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
     fig, ax = plt.subplots(figsize=(12, 8))
 
     if vmin is None or vmax is None:
-        valid_data = data[~np.isnan(data)]
-        if valid_data.size > 0:
-            max_abs = float(np.nanpercentile(np.abs(valid_data), 99))
-            if max_abs == 0:
-                max_abs = 0.1
-        else:
-            max_abs = 1.0
+        max_abs = symmetric_limit(data)
         vmin = -max_abs
         vmax = max_abs
     else:
@@ -139,10 +152,7 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
     # Optional shaded-relief underlay.
     draped = hillshade_elev is not None
     if draped:
-        z = np.asarray(hillshade_elev, dtype=float).reshape(shape)
-        ls = LightSource(azdeg=315, altdeg=45)
-        hs = ls.hillshade(np.nan_to_num(z, nan=np.nanmin(z)), vert_exag=2.0)
-        ax.imshow(hs, cmap="gray")
+        draw_hillshade(ax, hillshade_elev, shape)
 
     overlay_alpha = 0.6 if draped else 1.0
 
@@ -158,7 +168,7 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
 
     fig.colorbar(im, ax=ax, label='Change in ground height (m)  —  red: lowered, blue: raised')
 
-    _titled(ax, title, subtitle or DIFF_SUBTITLE)
+    titled(ax, title, subtitle or DIFF_SUBTITLE)
     apply_map_axes(ax, shape, cell_size)
 
     plt.tight_layout()
@@ -288,7 +298,6 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
     cls, info = classify_change(arr, stable=threshold)
 
     if reference_tif is not None:
-        import os
         tif_path = os.path.splitext(output_path)[0] + ".tif"
         save_geotiff(tif_path, cls, reference_tif)
 
@@ -296,10 +305,7 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
 
     draped = hillshade_elev is not None
     if draped:
-        z = np.asarray(hillshade_elev, dtype=float).reshape(shape)
-        ls = LightSource(azdeg=315, altdeg=45)
-        hs = ls.hillshade(np.nan_to_num(z, nan=np.nanmin(z)), vert_exag=2.0)
-        ax.imshow(hs, cmap="gray")
+        draw_hillshade(ax, hillshade_elev, shape)
 
     # Build the RGBA image directly so each class can have its own opacity
     # (stable nearly see-through, changed classes strong). Nearest-neighbour
@@ -321,7 +327,7 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
               framealpha=0.95, fontsize=9.5, title="How much the ground changed",
               title_fontsize=10)
 
-    _titled(ax, "Erosion / Deposition Map",
+    titled(ax, "Erosion / Deposition Map",
             "Where the ground was lowered (red) or raised (blue), grouped by how much"
             + (" — tectonic uplift removed" if uplift_removed else ""))
     apply_map_axes(ax, shape, cell_size)
@@ -332,3 +338,65 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
     plt.close()
 
     return output_path, info
+
+
+# Changes smaller than this (m) are left uncoloured on the side-by-side map,
+# the same floor classify_change uses for its "stable" band.
+SEPARATE_MAP_FLOOR = 0.05
+
+
+def plot_erosion_and_deposition_separately(data, shape, output_path, hillshade_elev=None,
+                                           cell_size=None, uplift_removed=False,
+                                           floor=SEPARATE_MAP_FLOOR):
+    """Erosion and deposition as two maps side by side, each on its own
+    colour scale.
+
+    On the combined map both share one scale, set by the largest changes.
+    When erosion dominates (as in most upland basins), that scale is so wide
+    that real but smaller deposition -- valley floors, fans, a lake filling
+    in -- falls into "stable" and disappears. Here each panel's scale comes
+    from its own changes only (99th percentile), so both are readable.
+    Returns output_path, or None if there is nothing valid to draw.
+    """
+    try:
+        arr = np.asarray(data, dtype=float).reshape(shape)
+        valid = np.isfinite(arr)
+        if not valid.any():
+            return None
+        n_valid = int(valid.sum())
+
+        panels = (
+            ("Where the ground was lowered", "Reds", np.where(valid & (arr < -floor), -arr, np.nan),
+             "Depth lowered (m)"),
+            ("Where sediment was laid down", "Blues", np.where(valid & (arr > floor), arr, np.nan),
+             "Thickness laid down (m)"),
+        )
+
+        fig, axes = plt.subplots(1, 2, figsize=(16, 8))
+        for i, (ax, (heading, cmap_name, values, cbar_label)) in enumerate(zip(axes, panels)):
+            if hillshade_elev is not None:
+                draw_hillshade(ax, hillshade_elev, shape, light=True)
+            shown = values[np.isfinite(values)]
+            share = 100.0 * shown.size / n_valid
+            if shown.size:
+                vmax = max(float(np.percentile(shown, 99)), 2 * floor)
+                cmap = plt.get_cmap(cmap_name).copy()
+                cmap.set_bad(alpha=0.0)
+                im = ax.imshow(values, cmap=cmap, norm=Normalize(vmin=0.0, vmax=vmax),
+                               interpolation="nearest")
+                fig.colorbar(im, ax=ax, label=cbar_label, shrink=0.75, extend="max")
+            share_txt = f"{share:.0f}%" if share >= 1 or share == 0 else "<1%"
+            titled(ax, heading, f"{share_txt} of the area changed by more than {_fmt_m(floor)} m",
+                   fontsize=13, sub_fontsize=9.5)
+            apply_map_axes(ax, shape, cell_size, scale_bar=(i == 1), north_arrow=(i == 0))
+
+        fig.suptitle("Separate Erosion and Deposition Maps"
+                     + (" (tectonic uplift removed)" if uplift_removed else ""),
+                     fontsize=14, fontweight="bold")
+        plt.tight_layout()
+        plt.savefig(output_path, bbox_inches="tight")
+        plt.close()
+        return output_path
+    except Exception as e:
+        logger.error(f"Separate erosion/deposition map failed: {e}", exc_info=True)
+        return None

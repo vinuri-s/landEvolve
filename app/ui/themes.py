@@ -11,17 +11,80 @@ def primary_button_style(font_size_px: int, padding: str) -> str:
             font-size: {font_size_px}px;
             font-weight: bold;
             padding: {padding};
-            background-color: #006400;
+            background-color: {ACCENT_GREEN};
             color: white;
             border-radius: 5px;
         }}
         QPushButton:hover {{
-            background-color: #008000;
+            background-color: {ACCENT_GREEN_HOVER};
         }}
         QPushButton:pressed {{
-            background-color: #004d00;
+            background-color: {ACCENT_GREEN_PRESSED};
         }}
     """
+
+
+# The app's green accent (selected tab, primary buttons).
+ACCENT_GREEN = "#006400"
+ACCENT_GREEN_HOVER = "#008000"
+ACCENT_GREEN_PRESSED = "#004d00"
+
+
+def palette_color(role, group=QPalette.ColorGroup.Active) -> QColor:
+    """A colour from the current theme's palette (see ThemeManager)."""
+    return QApplication.palette().color(group, role)
+
+
+def shade(color: QColor, percent: int = 115) -> QColor:
+    """`color` moved away from itself by `percent`: darker on a light theme
+    colour, lighter on a dark one. For borders, hover and highlight shades
+    that need to stand out from the background in either theme."""
+    return color.darker(percent) if color.lightness() > 127 else color.lighter(percent + 35)
+
+
+def results_tab_bar_style() -> str:
+    """Stylesheet for the results window's tabs: equal-width tabs, the
+    selected one in the app's green, the others in the theme's own button
+    colours so they read in both light and dark mode."""
+    button = palette_color(QPalette.ColorRole.Button)
+    text = palette_color(QPalette.ColorRole.ButtonText).name()
+    return f"""
+        QTabBar::tab {{
+            width: 140px;
+            height: 28px;
+            font-size: 12px;
+            font-weight: bold;
+            background-color: {shade(button).name()};
+            color: {text};
+            border: 1px solid {shade(button, 140).name()};
+            border-bottom: none;
+            padding: 3px 8px;
+        }}
+        QTabBar::tab:selected {{
+            background-color: {ACCENT_GREEN};
+            color: #ffffff;
+            border-color: {ACCENT_GREEN_PRESSED};
+            border-bottom: 2px solid {ACCENT_GREEN};
+        }}
+        QTabBar::tab:hover:!selected {{
+            background-color: {ACCENT_GREEN_HOVER};
+            color: #ffffff;
+        }}
+    """
+
+
+def card_list_style() -> str:
+    """Stylesheet for a list of clickable "card" rows (the process picker):
+    border, row dividers and hover derived from the theme's window colour,
+    selection in the theme's highlight colour."""
+    window = palette_color(QPalette.ColorRole.Window)
+    highlight = palette_color(QPalette.ColorRole.Highlight).name()
+    return (
+        f"QListWidget {{ border: 1px solid {shade(window, 140).name()}; border-radius: 6px; }}"
+        f"QListWidget::item {{ border-bottom: 1px solid {shade(window, 125).name()}; }}"
+        f"QListWidget::item:hover {{ background: {shade(window, 110).name()}; }}"
+        f"QListWidget::item:selected {{ background: {highlight}; }}"
+    )
 
 
 def mark_secondary_text(label):

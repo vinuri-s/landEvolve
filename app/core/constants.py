@@ -13,6 +13,9 @@ class SimulationDefaults:
     # Default interval between calculations within the simulation
     TIME_STEP = 10
 
+    # Default change (m) at which a tracked feature counts as "first affected"
+    FIRST_EFFECT_THRESHOLD = 0.01
+
 
 class ComponentDataKeys:
     """
@@ -40,6 +43,22 @@ class SimulationParamKeys:
     TRACK_FEATURE = "track_feature"
     FEATURE_SHAPEFILE = "feature_shapefile"
     FIRST_EFFECT_THRESHOLD = "first_effect_threshold"
+    BOUNDARY_MODE = "boundary_mode"
+
+
+class BoundaryModes:
+    """How water and sediment leave the modelled area (see runner.py)."""
+    # One outlet (lowest edge cell); all other edges closed. For a catchment.
+    CATCHMENT = "catchment"
+    # Every edge is an outlet. For a whole mountain or any multi-direction area.
+    OPEN = "open"
+
+    # Short names shown in Run Details and simulation_details.txt; the setup
+    # screen's "Water Leaves Through:" options start with the same words.
+    LABELS = {
+        CATCHMENT: "One outlet",
+        OPEN: "Every edge",
+    }
 
 
 class SimulationResultKeys:
@@ -51,6 +70,7 @@ class SimulationResultKeys:
     CHANGE_PLOT = "change_plot"
     GEOMORPHIC_CHANGE_PLOT = "geomorphic_change_plot"
     MASK_PLOT = "mask_plot"
+    SEPARATE_CHANGE_PLOT = "separate_change_plot"
     TIMELINE_HTML = "timeline_html"
     TERRAIN_TIMELINE_HTML = "terrain_timeline_html"
     FLUX_PLOT = "flux_plot"
@@ -63,6 +83,7 @@ class SimulationResultKeys:
     GRID_SIZE = "grid_size"
     DIFF_MAX = "diff_max"
     TRACKER_TIMELINE_HTML = "tracker_timeline_html"
+    TRACKER_FIRST_EFFECT = "tracker_first_effect"
     DIAG_ABS_MAX_CHANGE = "diag_abs_max_change"
     DIAG_DEPOSITION_CELLS = "diag_deposition_cells"
     DIAG_EROSION_CELLS = "diag_erosion_cells"
@@ -90,34 +111,110 @@ class SimulationResultsWindowConsts:
     WINDOW_TITLE_PROGRESS = "Simulation Progress"
     WINDOW_TITLE_RESULTS = "Simulation Results"
     TAB_2D_VISUALIZATION = "2D Visualization"
-    TAB_3D_VISUALIZATION = "3D Map"
+    TAB_3D_VISUALIZATION = "3D Visualization"
     TAB_TIMELINE = "Erosion Timeline"
     TAB_TERRAIN_TIMELINE = "Terrain Evolution"
-    TAB_ANALYSIS = "Analysis"
+    TAB_ANALYSIS = "Analysis Plots"
     TAB_FEATURE_TRACKING_MAP = "Feature Tracking Map"
     LBL_TIMELINE_NOT_AVAILABLE = "Erosion timeline not available for this simulation."
     LBL_TERRAIN_TIMELINE_NOT_AVAILABLE = "Terrain evolution animation not available for this simulation."
     LBL_ANALYSIS_NOT_AVAILABLE = "No analysis plots available for this simulation."
-    BTN_SHOW_STATS = "Show Statistics"
+    BTN_SHOW_STATS = "ⓘ Run Details"
+    TT_SHOW_STATS = "Settings used for this run, plus run time and memory."
     BTN_CLOSE = "Close"
+    TITLE_SIMULATION_FAILED = "Simulation Failed"
+
+    # The Analysis Plots tab: (result key, title, one-line description), in
+    # the order they are listed. Plots a run didn't produce are left out.
+    # Most important first: the gallery lists them top to bottom in this order.
+    ANALYSIS_PLOTS = (
+        (SimulationResultKeys.MASK_PLOT, "Erosion / Deposition Map",
+         "Where the ground was lowered (red) or raised by sediment (blue) "
+         "over the whole run, grouped by how much."),
+        (SimulationResultKeys.SEPARATE_CHANGE_PLOT, "Separate Erosion and Deposition Maps",
+         "Lowering and deposition as two maps, each on its own scale, so "
+         "smaller deposits (valley floors, fans, lakes filling in) aren't "
+         "hidden by bigger erosion."),
+        (SimulationResultKeys.FLUX_PLOT, "Sediment Budget Over Time",
+         "Total material removed, laid down again, and washed out of the "
+         "area since the start, year by year."),
+        (SimulationResultKeys.CHANGE_EVENTS_PLOT, "Onset and Peak of Landscape Change",
+         "Where the ground first started to change (circle) and where it "
+         "changed most (star)."),
+        (SimulationResultKeys.PROFILE_PLOT, "Profiles: How Much the Ground Changed",
+         "Ground height along the main flow path and across the spot that "
+         "changed most, at the start, halfway and end of the run."),
+        (SimulationResultKeys.DRAINAGE_NETWORK_PLOT, "Drainage Network",
+         "Where water gathers into streams and rivers at the end of the run "
+         "(darker, thicker blue = bigger stream)."),
+        (SimulationResultKeys.SOIL_THICKNESS_PLOT, "Soil / Alluvium Thickness",
+         "How much loose soil and sediment covers the bedrock at the end of the run."),
+    )
+
+
+class AnalysisGalleryConsts:
+    """
+    Presentation strings for the AnalysisGalleryWidget.
+    """
+    LBL_HEADING = "Plots"
+    LBL_HINT = "Drag to pan when zoomed in  ·  ← / → for other plots"
+
+
+class SummaryBannerConsts:
+    """
+    Presentation strings for the SummaryBanner (the headline-numbers line in
+    the results window). Filled in with str.format.
+    """
+    LINE = ("<b>{years:g} yr</b>, {area} km²:&nbsp;&nbsp;"
+            "{eroded_dot} <b>{eroded}</b> removed{sep}"
+            "{deposited_dot} <b>{deposited}</b> laid down{sep}"
+            "deepest drop <b>{deepest}</b>{sep}"
+            "<b>{pct_e:.0f}%</b> eroded, <b>{pct_d:.0f}%</b> gained")
+    TIP_LINES = (
+        "In {years:g} years, across {area:,.1f} km²:",
+        "• {eroded} of material removed (eroded): total volume lost "
+        "from every cell that was lowered.",
+        "• {deposited} of sediment laid down (deposited): total volume "
+        "added to every cell that was raised by sediment.",
+        "• Deepest drop {deepest}: the biggest lowering of the ground "
+        "at any single spot (see Profiles in Analysis Plots).",
+        "• {pct_e:.0f}% of the area eroded, {pct_d:.0f}% gained sediment "
+        "and {pct_s:.0f}% stayed stable (changed less than {stable_t}), "
+        "the same classes as the Erosion / Deposition Map.",
+    )
+    TIP_UPLIFT_REMOVED = "Tectonic uplift is excluded from these numbers."
 
 
 class SimulationStatsDialogConsts:
     """
     Presentation strings for the SimulationStatsDialog.
     """
-    WINDOW_TITLE = "Simulation Statistics"
-    HEADER_TITLE = "Simulation Performance Statistics"
-    GROUP_PERFORMANCE = "Performance Metrics"
+    WINDOW_TITLE = "Run Details"
+    HEADER_TITLE = "Run Details"
+    GROUP_PERFORMANCE = "Run time and memory"
     LBL_TOTAL_TIME = "Total Time:"
     LBL_START_TIME = "Start Time:"
     LBL_END_TIME = "End Time:"
     LBL_PEAK_RAM = "Peak RAM Usage:"
     LBL_FINAL_RAM = "Final RAM Usage:"
     LBL_AVERAGE_RAM = "Average RAM:"
-    GROUP_DETAILS = "Detailed Information"
+    GROUP_DETAILS = "Settings used"
     BTN_CLOSE = "Close"
     VALUE_NA = "N/A"
+
+
+class SimulationDetailsConsts:
+    """
+    Wording of the "Settings used" text, shared by the Run Details dialog and
+    the simulation_details.txt file written next to each run's outputs.
+    """
+    LBL_BOUNDARY = "Water Leaves Through: {}"
+    HEADER_FEATURE_TRACKING = "\n=== Feature Tracking ==="
+    VALUE_OFF = "Off"
+    LBL_FEATURE_SHAPEFILE = "Feature Shapefile: {}"
+    LBL_FIRST_EFFECT_THRESHOLD = "First-Effect Threshold: {:g} m"
+    LBL_FIRST_AFFECTED = "First Affected: about {:g} years into the run"
+    LBL_NEVER_AFFECTED = "First Affected: never (largest change {:g} m)"
 
 
 class ProgressTrackerWidgetConsts:
@@ -146,13 +243,20 @@ class Carousel2DWidgetConsts:
     BTN_RESET_SCALE = "Reset to Auto"
     CHK_SYMLOG = "Enhance small changes (log)"
     CHK_REMOVE_UPLIFT = "Remove tectonic uplift"
+    TT_SYMLOG = ("Use a symmetric-log color scale so faint erosion stays visible "
+                 "even when deposition dominates the range.")
+    TT_REMOVE_UPLIFT = ("Show erosion/deposition with the tectonic uplift subtracted "
+                        "(final - initial - uplift), so the geomorphic signal is visible.")
 
 
 class ZoomableImageViewConsts:
     """
-    Presentation strings for the ZoomableImageView widget.
+    Presentation strings for the ZoomableImageView widget and its ZoomControls.
     """
     LBL_NOT_FOUND = "Image not found:\n"
+    TT_ZOOM_IN = "Zoom in (or Ctrl + scroll up)"
+    TT_ZOOM_OUT = "Zoom out (or Ctrl + scroll down)"
+    TT_FIT = "Fit to view: show the whole image (or double-click it)"
 
 
 class HomeWindowConsts:
@@ -216,10 +320,56 @@ class ThreeDViewConsts:
     """
     LOG_FILE_NOT_FOUND = "3D plot file not found at: {}"
     LOG_GENERATION_FAILED = "Failed to generate 3D plot"
-    FILE_HTML_COMPARISON = "view_3d_comparison.html"
-    FILE_FALLBACK_TIFF = "final.tif"
-    STR_ELEVATION_SUBSTRING = "elevation"
-    EXT_TIFF = ".tif"
+    LBL_BUILDING = "Building the 3D view…"
+    LBL_FAILED = "The 3D view couldn't be built for this run."
+    TT_REMOVE_UPLIFT = ("Subtract tectonic uplift from the difference surface so the "
+                        "geomorphic erosion/deposition signal is visible.")
+
+
+class SimulationWindowConsts:
+    """
+    Presentation strings for the Simulation Setup window (only those shared
+    with other screens, or worth keeping in one place).
+    """
+    # "Water Leaves Through:" options; they start with BoundaryModes.LABELS.
+    DRAINAGE_ONE_OUTLET = f"{BoundaryModes.LABELS[BoundaryModes.CATCHMENT]} (a river basin or catchment)"
+    DRAINAGE_EVERY_EDGE = f"{BoundaryModes.LABELS[BoundaryModes.OPEN]} (a whole mountain or volcano)"
+    FIRST_EFFECT_PLACEHOLDER = f"e.g. {SimulationDefaults.FIRST_EFFECT_THRESHOLD:g}"
+    # DEM preview line under the map.
+    DEM_INFO_LINE = ("Size: {width}×{height} px &nbsp;·&nbsp; Area: {area} "
+                     "&nbsp;·&nbsp; Resolution: {resolution} "
+                     "&nbsp;·&nbsp; CRS: {crs} &nbsp;·&nbsp; Elevation: {elev}")
+    DEM_INFO_TOOLTIP = ("Size: {width} × {height} px\nArea: {area} (data cells only, NoData excluded)\n"
+                        "Resolution: {resolution}\nCRS: {crs}\nElevation: {elev} (mean {mean} m)")
+    DEM_LOCATION_UNKNOWN = ("This DEM's location is unknown (no usable coordinate "
+                            "system), so the map isn't centred on it.")
+    PLACEHOLDER_LOCATION_UNKNOWN = "Location unknown"
+    PLACEHOLDER_LOCATION_UNKNOWN_SUB = ("This DEM has no usable coordinate system, so it "
+                                        "can't be placed on the map. It can still be simulated.")
+    VALUE_NA = "n/a"
+
+
+class SimulationValidatorConsts:
+    """
+    Warning titles and messages shown when the Simulation Setup form is invalid.
+    """
+    TITLE_MISSING = "Missing Data"
+    TITLE_INVALID = "Invalid Input"
+    TITLE_INVALID_OUTPUT = "Invalid Output Folder"
+    TITLE_UNSUPPORTED_ROUTING = "Unsupported Flow Routing"
+    MSG_NO_DEM = "Please select an input DEM file."
+    MSG_DEM_NOT_FOUND = "The selected input DEM file could not be found. Please choose it again."
+    MSG_NO_OUTPUT = "Please select an output folder."
+    MSG_OUTPUT_UNUSABLE = "Couldn't use the selected output folder:\n{}"
+    MSG_STEP_TOO_LONG = "The time step can't be longer than the simulation period."
+    MSG_BAD_TIMES = "Please enter valid positive numbers for time parameters"
+    MSG_UNSUPPORTED_ROUTING = (
+        "'{}' sends water to several neighbours at once, which the "
+        "erosion processes can't use. Edit Water Flow Routing and choose "
+        "FlowDirectorD8 (or FlowDirectorSteepest).")
+    MSG_NO_SHAPEFILE = "Please select a shapefile for the tracked feature."
+    MSG_BAD_THRESHOLD = ("First-effect threshold must be a positive number; "
+                         f"using {SimulationDefaults.FIRST_EFFECT_THRESHOLD:g} m.")
 
 
 class AddComponentDlgConsts:

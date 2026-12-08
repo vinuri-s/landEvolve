@@ -101,3 +101,42 @@ def test_collects_a_valid_run(window, monkeypatch, auto_accept_dialogs, dem_path
     params = window.collect_simulation_params()
     assert params is not None, warnings_shown
     assert os.path.isdir(tmp_path / "out")
+
+
+def test_unusable_output_folder_warns(window, auto_accept_dialogs, dem_path, tmp_path,
+                                      monkeypatch, warnings_shown):
+    window.input_tiff_path = dem_path
+    window.output_folder_field.set_path(str(tmp_path / "out"))
+    window._open_add_dialog(window._remaining_component_types()[0])
+
+    def refuse(path):
+        raise PermissionError("access denied")
+    monkeypatch.setattr(window.controller, "prepare_output_folder", refuse)
+
+    assert window.collect_simulation_params() is None
+    assert [w[0] for w in warnings_shown] == ["Invalid Output Folder"]
+
+
+def test_dem_without_a_crs_says_its_location_is_unknown(window, tmp_path, monkeypatch):
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+    from app.core.constants import SimulationWindowConsts
+
+    path = str(tmp_path / "nocrs.tif")
+    with rasterio.open(path, "w", driver="GTiff", height=10, width=10, count=1,
+                       dtype="float32", transform=from_origin(0, 10, 1, 1)) as ds:
+        ds.write(np.ones((10, 10), dtype="float32"), 1)
+    loaded = []
+    monkeypatch.setattr(window.map_widget, "load_map", lambda *a: loaded.append(a))
+
+    window.input_tiff_path = path
+    window._load_input_preview()
+    assert loaded == []  # the map isn't recentred anywhere
+    assert SimulationWindowConsts.DEM_LOCATION_UNKNOWN in window.dem_info_label.text()
+
+
+def test_dem_preview_labels_resolution_in_crs_units(window, dem_path):
+    window.input_tiff_path = dem_path
+    window._show_dem_info(dem_path)
+    assert "Resolution: 10.0 m" in window.dem_info_label.text()

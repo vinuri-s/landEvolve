@@ -14,23 +14,25 @@ from landlab.components import (
     LithoLayers,
 )
 
+from app.core.logging.manager import LogManager
+from app.engine.raster_model import read_onto_grid
 from app.engine.space_fix import patch_space_large_scale_eroder
+
+logger = LogManager.get_logger("engine")
 
 # Root-cause fix for a confirmed Landlab bug (see space_fix.py for the full
 # explanation): replaces the compiled inner loop's exact-equality edge case
 # with a corrected, numba-compiled equivalent. Safe no-op if numba isn't
 # installed -- the _clamp_space_outliers() guard below still protects
-# against it either way. Logged explicitly (not silent) so a run's console
-# output/log always shows which path was actually active -- this was
-# previously silent, which made it impossible to tell from a run's log
-# whether the fix was really in effect or the guard was doing all the work.
+# against it either way. Logged so the engine log always shows which path
+# was active (the fix, or only the guard).
 if patch_space_large_scale_eroder():
-    print("SPACE fix: numba-corrected _sequential_ero_depo active "
-          "(root-cause fix for landlab/landlab#1901-family bug).")
+    logger.info("SPACE fix: numba-corrected _sequential_ero_depo active "
+                "(root-cause fix for landlab/landlab#1901-family bug).")
 else:
-    print("SPACE fix: numba not installed -- using Landlab's original "
-          "_sequential_ero_depo, protected only by the statistical outlier "
-          "guard (_clamp_space_outliers). Install numba for the root-cause fix.")
+    logger.warning("SPACE fix: numba not installed -- using Landlab's original "
+                   "_sequential_ero_depo, protected only by the statistical outlier "
+                   "guard (_clamp_space_outliers). Install numba for the root-cause fix.")
 
 
 # =========================================================
@@ -51,6 +53,38 @@ class SimulationComponent(abc.ABC):
             self.grid.add_field(name, value, at=at)
 
 
+def _load_rate_raster(grid, path, fallback, label, transform=None, crs=None):
+    """Per-node rate field (uplift, precipitation) from a raster, for the
+    Spatial modes. The raster is warped onto the grid by its georeferencing
+    (``transform``/``crs`` are the grid's, from RasterModel) and only
+    stretched to the grid's shape when it or the grid has no CRS. NoData and
+    cells the raster doesn't cover take the raster's mean. Any failure falls
+    back to the uniform value `fallback`."""
+    n = grid.number_of_nodes
+    if not path or not os.path.exists(path):
+        logger.warning(f"{label}: raster not found; using the uniform value {fallback:g}.")
+        return np.full(n, fallback, dtype=float)
+    try:
+        data, warped = read_onto_grid(path, grid.shape, transform=transform, crs=crs)
+    except Exception as e:  # unreadable / unsupported raster: run with the uniform value
+        logger.warning(f"{label}: raster load failed ({e}); using the uniform value {fallback:g}.")
+        return np.full(n, fallback, dtype=float)
+    if not warped:
+        logger.warning(f"{label}: {os.path.basename(path)} could not be placed by its "
+                       "georeference (the raster or the DEM has no CRS); stretched it to "
+                       "the grid's shape instead.")
+    flat = data.flatten()
+    if np.isnan(flat).any():
+        if np.isfinite(flat).any():
+            fill = float(np.nanmean(flat))
+        else:
+            logger.warning(f"{label}: {os.path.basename(path)} has no data over the model "
+                           f"area; using the uniform value {fallback:g}.")
+            fill = fallback
+        flat = np.where(np.isnan(flat), fill, flat)
+    return flat
+
+
 # =========================================================
 # TECTONICS
 # =========================================================
@@ -67,7 +101,7 @@ class TectonicsComponent(SimulationComponent):
 
     * **Uniform** — constant block uplift: every core node rises at
                     ``uplift_rate`` (length/time).
-    * **Spatial** — per-node uplift rate from a raster (resampled to the grid),
+    * **Spatial** — per-node uplift rate from a raster (warped onto the grid),
                     for differential / tilted uplift across the domain.
 
     Correctness details:
@@ -92,30 +126,13 @@ class TectonicsComponent(SimulationComponent):
 
         n = grid.number_of_nodes
         if self.mode == "Spatial":
-            self._rate_field = self._load_raster(grid, params.get("uplift_raster"))
+            # grid_transform / grid_crs are injected by the runner (the
+            # model grid's georeference) so the raster is warped into place.
+            self._rate_field = _load_rate_raster(
+                grid, params.get("uplift_raster"), self.uplift_rate, "TectonicsComponent",
+                transform=params.get("grid_transform"), crs=params.get("grid_crs"))
         else:
             self._rate_field = np.full(n, self.uplift_rate, dtype=float)
-
-    def _load_raster(self, grid, path):
-        n = grid.number_of_nodes
-        if not path or not os.path.exists(path):
-            print("TectonicsComponent: uplift raster not found; using uniform uplift rate.")
-            return np.full(n, self.uplift_rate, dtype=float)
-        try:
-            import rasterio
-            from rasterio.enums import Resampling
-            with rasterio.open(path) as src:
-                data = src.read(1, out_shape=grid.shape, resampling=Resampling.bilinear).astype(float)
-                if src.nodata is not None:
-                    data[data == src.nodata] = np.nan
-            flat = data.flatten()
-            if np.isnan(flat).any():
-                mean = np.nanmean(flat)
-                flat = np.where(np.isnan(flat), mean if np.isfinite(mean) else self.uplift_rate, flat)
-            return flat
-        except Exception as e:
-            print(f"TectonicsComponent: uplift raster load failed ({e}); using uniform uplift.")
-            return np.full(n, self.uplift_rate, dtype=float)
 
     def run(self, dt):
         if dt <= 0:
@@ -153,7 +170,7 @@ class PrecipitationComponent(SimulationComponent):
     * **Uniform**    — constant effective precipitation over the whole grid
                        (the standard LEM baseline).
     * **Spatial**    — per-node effective precipitation from a (mean-annual)
-                       rainfall raster, resampled to the grid: orographic /
+                       rainfall raster, warped onto the grid: orographic /
                        spatial gradients, constant in time.
     * **Stochastic** — inter-period climate variability: each timestep draws a
                        mean precipitation from a gamma distribution (mean =
@@ -194,8 +211,10 @@ class PrecipitationComponent(SimulationComponent):
 
         # Static per-node spatial field (Spatial mode only); other modes are
         # spatially uniform and computed per step.
-        self._spatial = self._load_raster(grid, params.get("precipitation_raster")) \
-            if self.mode == "Spatial" else None
+        self._spatial = _load_rate_raster(
+            grid, params.get("precipitation_raster"), self.precip, "PrecipitationComponent",
+            transform=params.get("grid_transform"), crs=params.get("grid_crs"),
+        ) if self.mode == "Spatial" else None
 
         self._apply(self._field_for_now())
 
@@ -230,27 +249,6 @@ class PrecipitationComponent(SimulationComponent):
         scale = self.precip * cv * cv
         return float(self._rng.gamma(shape, scale))
 
-    def _load_raster(self, grid, path):
-        n = grid.number_of_nodes
-        if not path or not os.path.exists(path):
-            print("PrecipitationComponent: raster not found; using uniform precipitation value.")
-            return np.full(n, self.precip, dtype=float)
-        try:
-            import rasterio
-            from rasterio.enums import Resampling
-            with rasterio.open(path) as src:
-                data = src.read(1, out_shape=grid.shape, resampling=Resampling.bilinear).astype(float)
-                if src.nodata is not None:
-                    data[data == src.nodata] = np.nan
-            flat = data.flatten()
-            if np.isnan(flat).any():
-                mean = np.nanmean(flat)
-                flat = np.where(np.isnan(flat), mean if np.isfinite(mean) else self.precip, flat)
-            return flat
-        except Exception as e:
-            print(f"PrecipitationComponent: raster load failed ({e}); using uniform precipitation.")
-            return np.full(n, self.precip, dtype=float)
-
     def run(self, dt):
         self._elapsed += dt
         self._apply(self._field_for_now())
@@ -261,6 +259,45 @@ class PrecipitationComponent(SimulationComponent):
 # =========================================================
 
 class BaseSpaceComponent(SimulationComponent):
+    """Shared wrapper around a Landlab SPACE eroder (``Space`` or
+    ``SpaceLargeScaleEroder``, set by the subclass as ``eroder_class``).
+
+    Each step it clips negative soil, pushes lithology/vegetation-adjusted
+    erodibility into the eroder, runs it, then reverts any node hit by the
+    known Landlab numerical blow-up (see _clamp_space_outliers). Parameters
+    the eroder doesn't accept (e.g. ``soil_depth``, ``lithology_type``,
+    ``geology_file``) are filtered out against its signature.
+    """
+
+    eroder_class = None  # set by subclasses
+
+    def __init__(self, grid, **params):
+        super().__init__(grid)
+
+        self._ensure_fields(params.get("soil_depth", 1.0))
+
+        valid = inspect.signature(self.eroder_class.__init__).parameters
+        safe_params = {k: v for k, v in params.items() if k in valid}
+
+        self.space = self.eroder_class(grid, **safe_params)
+
+        # Store base erodibility for lithology/vegetation scaling each step.
+        # These are the user-configured values before any modifier is applied.
+        self._base_K_br = float(params.get("K_br", 1e-5))
+        self._base_K_sed = float(params.get("K_sed", 1e-3))
+
+    def run(self, dt):
+        self._clip_soil()
+        _apply_litho_veg_to_space(self)
+
+        z_before = self.grid.at_node["topographic__elevation"].copy()
+        br_before = self.grid.at_node["bedrock__elevation"].copy()
+        H_before = self.grid.at_node["soil__depth"].copy()
+
+        self.space.run_one_step(dt)
+
+        _log_space_fix_diagnostics(self.grid.shape[1])
+        _clamp_space_outliers(self.grid, z_before, br_before, H_before)
 
     def _clip_soil(self):
         np.clip(
@@ -420,33 +457,33 @@ def _clamp_space_outliers(grid, z_before, br_before, H_before):
         f"Δz={bad_deltas[i]:.3g}m)"
         for i in order
     )
-    print(f"SPACE outlier guard: reverted {n_bad} node(s) with non-physical "
-          "elevation change this step (known Landlab SPACE numerical edge "
-          f"case, see landlab/landlab#1901). Worst: {locations}")
+    logger.warning(f"SPACE outlier guard: reverted {n_bad} node(s) with non-physical "
+                   "elevation change this step (known Landlab SPACE numerical edge "
+                   f"case, see landlab/landlab#1901). Worst: {locations}")
     return n_bad
 
 
 def _log_space_fix_diagnostics(grid_ncols):
-    """Print how often each corrected pathway in space_fix.py's numba
-    replacement actually fired this step (only when non-zero, to avoid log
-    spam) -- real telemetry instead of guessing whether the fix is engaging.
+    """Log how often each corrected pathway in space_fix.py's numba
+    replacement fired this step (only when non-zero, to avoid log spam).
 
-    Also reports which code branch produced any notably large (>1 m) single-
-    step change: branch 1 (slope<=0) is Landlab's own documented mechanism
-    for filling a real local depression with actual deposition -- a
-    legitimate model prediction, not a bug. Branches 3/4 (the exp/log
-    formulas) producing a large jump would instead point at a still-
-    unidentified numerical issue worth investigating further.
+    Also logs which code branch produced any notably large (>1 m) single-
+    step soil change. The linear branches (thickness limit, slope<=0, zero
+    entrainment) only add settled sediment, so a large value there is the
+    model's prediction for a pit or flat receiving a lot of sediment. A
+    large jump from the exp/log formulas would instead be worth
+    investigating as a numerical problem. (Only SpaceLargeScaleEroder is
+    patched; a Space run never records anything here.)
     """
     from app.engine.space_fix import get_and_reset_diag_counts, get_and_reset_diag_samples
     counts = get_and_reset_diag_counts()
     if any(counts.values()):
-        print(f"SPACE fix diagnostics: {counts}")
+        logger.info(f"SPACE fix diagnostics: {counts}")
 
     samples = get_and_reset_diag_samples(grid_ncols)
     for s in samples:
-        print(f"SPACE large-Δstep: (row {s['row']}, col {s['col']}) "
-              f"ΔH={s['delta_H']:.3g}m slope={s['slope']:.4g} via [{s['branch']}]")
+        logger.info(f"SPACE large-Δstep: (row {s['row']}, col {s['col']}) "
+                    f"ΔH={s['delta_H']:.3g}m slope={s['slope']:.4g} via [{s['branch']}]")
 
 
 # =========================================================
@@ -634,34 +671,9 @@ class LithoLayersComponent(SimulationComponent):
 # =========================================================
 
 class SpaceComponent(BaseSpaceComponent):
+    """Landlab ``Space`` (Shobe et al. 2017)."""
 
-    def __init__(self, grid, **params):
-        super().__init__(grid)
-
-        self._ensure_fields(params.get("soil_depth", 1.0))
-
-        valid = inspect.signature(Space.__init__).parameters
-        safe_params = {k: v for k, v in params.items() if k in valid}
-
-        self.space = Space(grid, **safe_params)
-
-        # Store base erodibility for lithology/vegetation scaling each step.
-        # These are the user-configured values before any modifier is applied.
-        self._base_K_br = float(params.get("K_br", 1e-5))
-        self._base_K_sed = float(params.get("K_sed", 1e-3))
-
-    def run(self, dt):
-        self._clip_soil()
-        _apply_litho_veg_to_space(self)
-
-        z_before = self.grid.at_node["topographic__elevation"].copy()
-        br_before = self.grid.at_node["bedrock__elevation"].copy()
-        H_before = self.grid.at_node["soil__depth"].copy()
-
-        self.space.run_one_step(dt)
-
-        _log_space_fix_diagnostics(self.grid.shape[1])
-        _clamp_space_outliers(self.grid, z_before, br_before, H_before)
+    eroder_class = Space
 
 
 # =========================================================
@@ -669,32 +681,10 @@ class SpaceComponent(BaseSpaceComponent):
 # =========================================================
 
 class SpaceLargeScaleEroderComponent(BaseSpaceComponent):
+    """Landlab ``SpaceLargeScaleEroder`` (its inner loop is replaced by the
+    corrected version in space_fix.py when numba is installed)."""
 
-    def __init__(self, grid, **params):
-        super().__init__(grid)
-
-        self._ensure_fields(params.get("soil_depth", 1.0))
-
-        valid = inspect.signature(SpaceLargeScaleEroder.__init__).parameters
-        safe_params = {k: v for k, v in params.items() if k in valid}
-
-        self.space = SpaceLargeScaleEroder(grid, **safe_params)
-
-        self._base_K_br = float(params.get("K_br", 1e-5))
-        self._base_K_sed = float(params.get("K_sed", 1e-3))
-
-    def run(self, dt):
-        self._clip_soil()
-        _apply_litho_veg_to_space(self)
-
-        z_before = self.grid.at_node["topographic__elevation"].copy()
-        br_before = self.grid.at_node["bedrock__elevation"].copy()
-        H_before = self.grid.at_node["soil__depth"].copy()
-
-        self.space.run_one_step(dt)
-
-        _log_space_fix_diagnostics(self.grid.shape[1])
-        _clamp_space_outliers(self.grid, z_before, br_before, H_before)
+    eroder_class = SpaceLargeScaleEroder
 
 
 # =========================================================
@@ -733,12 +723,22 @@ class FlowAccumulatorComponent(SimulationComponent):
     def __init__(self, grid, **params):
         super().__init__(grid)
 
-        # 🚨 CRITICAL FIX: strip ALL non-landlab args
+        # FlowAccumulator hands unknown keyword arguments on to Landlab
+        # (which rejects them), so drop keys that belong to other components.
         for bad in ["erodibility_map", "lithology_type", "geology_file"]:
             params.pop(bad, None)
 
         if "water__unit_flux_in" not in grid.at_node:
             grid.add_ones("water__unit_flux_in", at="node")
+
+        _director = str(params.get("flow_director", "")).upper()
+        if "MFD" in _director or "DINF" in _director:
+            # Landlab's SPACE erosion components and LakeMapperBarnes refuse
+            # route-to-multiple grids; fail clearly instead of deep in Landlab.
+            raise ValueError(
+                f"Flow routing '{params.get('flow_director')}' sends water to several "
+                "neighbours at once, which the erosion processes can't use. "
+                "Use FlowDirectorD8 or FlowDirectorSteepest.")
 
         self.flow = FlowAccumulator(grid, **params)
 
@@ -810,7 +810,9 @@ class DepthDependentDiffuserComponent(SimulationComponent):
 
         # DepthDependentDiffuser.soilflux() is a plain explicit forward-Euler
         # update (elevation += dhdt * dt) with no stability check of its own.
-        # Explicit diffusion is only stable when dt <= dx^2 / (4*D); at fine
+        # Explicit diffusion is only stable when dt <= dx^2 / (4*D). Here the
+        # flux is K * H* * (1 - exp(-H/H*)) * slope, so the largest effective
+        # diffusivity is D = K * H* (the decay depth), not K alone. At fine
         # grid resolutions (e.g. sub-metre LiDAR DEMs) a user-chosen dt of
         # years-to-decades can be many times over that limit, which makes the
         # elevation field oscillate and diverge -- this in turn produces an
@@ -819,15 +821,15 @@ class DepthDependentDiffuserComponent(SimulationComponent):
         # too). Substepping internally keeps this component numerically
         # stable regardless of what dt or grid resolution the user picks, so
         # nothing else needs to change.
-        K = float(self.diff._K)
-        if K > 0:
+        D_eff = float(self.diff._K) * float(self.diff._soil_transport_decay_depth)
+        if D_eff > 0:
             cell_size = min(float(self.grid.dx), float(self.grid.dy))
-            dt_max = (cell_size ** 2) / (4.0 * K)
+            dt_max = (cell_size ** 2) / (4.0 * D_eff)
             n_substeps = max(1, int(np.ceil(dt / dt_max)))
             if n_substeps > 10000:
-                print(f"DepthDependentDiffuserComponent: stability would require "
-                      f"{n_substeps} substeps for dt={dt}; capping at 10000 "
-                      "(diffusivity may be unrealistically high for this grid resolution).")
+                logger.warning(f"DepthDependentDiffuserComponent: stability would require "
+                               f"{n_substeps} substeps for dt={dt}; capping at 10000 "
+                               "(diffusivity may be unrealistically high for this grid resolution).")
                 n_substeps = 10000
         else:
             n_substeps = 1

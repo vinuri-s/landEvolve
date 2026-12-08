@@ -38,10 +38,6 @@ class MapViewWidget:
         # We route Javascript errors straight into the Python Logging Architecture
         logger.debug(f"JS {level.name}: {message} (Line {line} in {source})")
         
-    def clear(self):
-        """Clears the map by setting an empty HTML document."""
-        self.web_view.setHtml("")
-
     def load_map(self, latitude: float, longitude: float):
         """Renders the interactive MapLibre map centred on the given point
         (page: resources/web/map/)."""

@@ -1,8 +1,32 @@
-import os
-from PyQt6.QtWidgets import QScrollArea, QLabel, QSizePolicy
+from PyQt6.QtWidgets import QScrollArea, QLabel, QSizePolicy, QWidget, QHBoxLayout, QToolButton
 from PyQt6.QtGui import QPixmap, QCursor
 from PyQt6.QtCore import Qt, QPoint
 from app.core.constants import ZoomableImageViewConsts
+
+
+class ZoomControls(QWidget):
+    """Three small view-control icons for a ZoomableImageView: zoom in, zoom
+    out, fit to view. Text glyphs rather than image icons, so they follow the
+    theme's text colour in light and dark mode."""
+
+    def __init__(self, view, parent=None):
+        super().__init__(parent)
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(2)
+        for glyph, tip, slot in (
+            ("+", ZoomableImageViewConsts.TT_ZOOM_IN, view.zoom_in),
+            ("−", ZoomableImageViewConsts.TT_ZOOM_OUT, view.zoom_out),
+            ("⤢", ZoomableImageViewConsts.TT_FIT, view.fit_to_view),
+        ):
+            b = QToolButton()
+            b.setText(glyph)
+            b.setToolTip(tip)
+            b.setFixedSize(30, 28)
+            b.setStyleSheet("QToolButton { font-size: 16px; }")
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
+            b.clicked.connect(slot)
+            lay.addWidget(b)
 
 
 class ZoomableImageView(QScrollArea):
@@ -34,11 +58,12 @@ class ZoomableImageView(QScrollArea):
 
     def load(self, path: str) -> bool:
         """Load an image from disk at fit-to-panel zoom. Returns False (and
-        shows a placeholder message) if the path doesn't exist."""
-        if not path or not os.path.exists(path):
+        shows a placeholder message) if it is missing or can't be read."""
+        pixmap = QPixmap(path) if path else QPixmap()
+        if pixmap.isNull():
             self.set_placeholder(f"{ZoomableImageViewConsts.LBL_NOT_FOUND}{path}")
             return False
-        self._pixmap = QPixmap(path)
+        self._pixmap = pixmap
         self._zoom = self._MIN_ZOOM
         self._render()
         return True
@@ -99,10 +124,31 @@ class ZoomableImageView(QScrollArea):
         else:
             super().wheelEvent(event)
 
-    def mouseDoubleClickEvent(self, event):
-        # Reset to fit-to-panel.
+    def zoom_in(self):
+        self._zoom_by(self._ZOOM_STEP ** 2)
+
+    def zoom_out(self):
+        self._zoom_by(1.0 / self._ZOOM_STEP ** 2)
+
+    def _zoom_by(self, factor):
+        if not self.has_image():
+            return
+        # Keep the point at the centre of the view in the centre after zooming.
+        h, v = self.horizontalScrollBar(), self.verticalScrollBar()
+        cx = (h.value() + self.viewport().width() / 2) / max(1, self._label.width())
+        cy = (v.value() + self.viewport().height() / 2) / max(1, self._label.height())
+        self._zoom = max(self._MIN_ZOOM, min(self._MAX_ZOOM, self._zoom * factor))
+        self._render()
+        h.setValue(int(cx * self._label.width() - self.viewport().width() / 2))
+        v.setValue(int(cy * self._label.height() - self.viewport().height() / 2))
+
+    def fit_to_view(self):
+        """Reset zoom so the whole image fits the panel."""
         self._zoom = self._MIN_ZOOM
         self._render()
+
+    def mouseDoubleClickEvent(self, event):
+        self.fit_to_view()
         super().mouseDoubleClickEvent(event)
 
     def mousePressEvent(self, event):

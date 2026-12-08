@@ -47,7 +47,12 @@ class SimulationStatsDialog(QDialog):
         
         start_time = self.stats_data.get(SimulationStatsKeys.START_TIME)
         start_time_str = start_time.strftime("%Y-%m-%d %H:%M:%S") if isinstance(start_time, datetime.datetime) else str(start_time)
-        end_time_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        # End = start + run time (not "now", which is when the dialog opened).
+        if isinstance(start_time, datetime.datetime):
+            end_time = start_time + datetime.timedelta(milliseconds=final_time_ms)
+            end_time_str = end_time.strftime("%Y-%m-%d %H:%M:%S")
+        else:
+            end_time_str = SimulationStatsDialogConsts.VALUE_NA
         
         peak_ram = self.stats_data.get(SimulationStatsKeys.PEAK_RAM, 0)
         final_ram = self.stats_data.get(SimulationStatsKeys.FINAL_RAM, 0)
@@ -81,9 +86,9 @@ class SimulationStatsDialog(QDialog):
         perf_scroll = QScrollArea()
         perf_scroll.setWidgetResizable(True)
         perf_scroll.setWidget(perf_group)
-        layout.addWidget(perf_scroll, 1)
-        
-        # Details Group
+
+        # Settings used (shown first: "which settings produced this result?"
+        # matters more to users than run time and memory).
         details_group = QGroupBox(SimulationStatsDialogConsts.GROUP_DETAILS)
         details_layout = QVBoxLayout(details_group)
         
@@ -97,6 +102,9 @@ class SimulationStatsDialog(QDialog):
         details_scroll.setWidgetResizable(True)
         details_scroll.setWidget(details_group)
         layout.addWidget(details_scroll, 2)
+
+        # Run time and memory, below the settings.
+        layout.addWidget(perf_scroll, 1)
         
         # Close Button
         close_btn = QPushButton(SimulationStatsDialogConsts.BTN_CLOSE)

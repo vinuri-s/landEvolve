@@ -13,6 +13,9 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 from app.core.constants import DynamicFormConsts
+from app.core.logging.manager import LogManager
+
+logger = LogManager.get_logger("ui")
 from app.ui.widgets.info_icon import make_info_icon
 
 
@@ -63,7 +66,9 @@ class LithologyPickerWidget(QWidget):
         controller = LithologyController()
         try:
             self._lithologies = controller.get_lithologies()
-        except Exception:
+        except Exception as e:
+            # The rock-type list is optional: fall back to custom values only.
+            logger.error(f"Couldn't load lithologies: {e}")
             self._lithologies = []
         finally:
             controller.close()

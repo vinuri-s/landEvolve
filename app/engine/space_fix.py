@@ -43,6 +43,10 @@ ops):
    each step, but with H_star as small as 0.5 that's still only 200
    H_star-units of headroom, and a single already-marginal step could push
    a node close enough to that boundary for the *next* step to overflow.
+4. The deposition == entrainment ("blowup") formula uses ``H_star`` as its
+   prefactor, as in Shobe et al. (2017) eq. 34 and Landlab's own ``Space``.
+   Landlab's ``SpaceLargeScaleEroder`` multiplies by the current soil depth
+   ``H`` instead, which gives the wrong depth whenever ``H != H_star``.
 
 If numba isn't installed, ``patch_space_large_scale_eroder()`` is a no-op --
 the engine falls back to Landlab's original (buggy but functional) code,
@@ -86,14 +90,19 @@ _EXP_ARG_CAP = 500.0
 diag_counts = np.zeros(4, dtype=np.int64)
 
 # Branch-tracking for nodes with an unusually large single-step |ΔH|: which
-# code path produced it, so we can tell a legitimate depression-fill (the
-# plain linear branch, triggered by slope <= 0 -- Landlab's own documented
-# mechanism for filling a real local sink with actual deposition) apart from
-# a still-unidentified numerical bug in the exp/log branches. Branch codes:
+# code path produced it, so a large change from the linear branches can be
+# told apart from one produced by the exp/log formulas. Branch codes:
 #   0 = linear, because H_loc > thickness_lim
-#   1 = linear, because slope_loc <= 0            (genuine local depression)
-#   2 = linear, because sed_erosion_loc == 0
-#   3 = near-singular exp/log branch (the fix already applied)
+#   1 = linear, because slope_loc <= 0 (flat or uphill to the receiver: a pit
+#       or a flooded node). SpaceLargeScaleEroder zeroes the entrainment
+#       terms on flooded (slope < 0) nodes and they are zero at slope == 0,
+#       so this is pure settling, H += depo_rate/(1-phi)*dt (Shobe et al.
+#       2017, eq. 35: no entrainment). A large value here means a lot of
+#       sediment arrived from upstream, which is the model's prediction, not
+#       a numerical fault.
+#   2 = linear, because sed_erosion_loc == 0 (same settling-only update)
+#   3 = deposition == entrainment closed form (exact singular point, or the
+#       normal formula lost precision near it)
 #   4 = normal exp/log branch (not near-singular)
 _DIAG_SAMPLE_THRESHOLD = 1.0  # metres; only record notably large steps
 _DIAG_SAMPLE_CAP = 200
@@ -105,9 +114,9 @@ diag_sample_slope = np.zeros(_DIAG_SAMPLE_CAP, dtype=np.float64)
 
 _BRANCH_NAMES = {
     0: "linear (thickness_lim)",
-    1: "linear (slope<=0, likely real depression fill)",
-    2: "linear (sed_erosion==0)",
-    3: "near_singular (our fix)",
+    1: "linear (slope<=0, settling only)",
+    2: "linear (sed_erosion==0, settling only)",
+    3: "near_singular (depo==entrainment closed form)",
     4: "normal exp/log",
 }
 
@@ -238,10 +247,21 @@ def _build_fixed_sequential_ero_depo():
                 if use_safe:
                     counts[0] += 1
                     branch_code = 3
-                    # Numerically safe branch (Landlab's "blowup" case) --
-                    # the correct closed-form limit as ratio -> 1.
+                    # Closed-form solution for deposition == entrainment
+                    # (ratio == 1; Landlab's "blowup" case). With
+                    # d = depo_rate/(1-phi), e = sed_erosion/(1-phi) the soil
+                    # ODE is dH/dt = d - e*(1 - exp(-H/H*)); for d == e it
+                    # becomes d(exp(H/H*))/dt = e/H*, so
+                    #   H(dt) = H* * ln(e*dt/H* + exp(H0/H*))
+                    # (Shobe et al. 2017, eq. 34; Landlab's Space uses the
+                    # same H_star prefactor). Landlab's SpaceLargeScaleEroder
+                    # multiplies by H_loc instead of H_star, which is wrong:
+                    # with e = 0 it would turn H0 into H0**2/H* rather than
+                    # leaving it unchanged. We use H_star. This is also the
+                    # limit of the normal formula as ratio -> 1, so it is the
+                    # right fallback when that formula loses precision.
                     arg = ((sed_erosion_loc / (1 - phi)) / H_star) * dt
-                    H_loc = H_loc * math.log(arg + math.exp(exp_arg2))
+                    H_loc = H_star * math.log(arg + math.exp(exp_arg2))
                 else:
                     if capped:
                         counts[3] += 1

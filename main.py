@@ -3,6 +3,12 @@ import os
 import faulthandler
 import matplotlib
 matplotlib.use('Agg')
+# Engine messages contain characters such as "≥" and "→". A Windows console
+# (cp1252) can't encode them, and the resulting UnicodeEncodeError used to
+# kill a run at its last step. Replace what the console can't show instead.
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None and hasattr(_stream, "reconfigure"):
+        _stream.reconfigure(errors="replace")
 # QtWebEngine (Chromium) flags, which must be set before Qt loads. The list,
 # and why each flag is there, is in app/core/web_engine_flags.py; one flag is
 # only added in remote desktop sessions. Setting QTWEBENGINE_CHROMIUM_FLAGS
@@ -75,8 +81,17 @@ def main():
     # without Event Viewer or admin rights. dump_traceback_later is a
     # heartbeat that periodically dumps all thread stacks too, so a genuine
     # hang (not a crash) leaves the same kind of evidence behind.
+    # The file is opened fresh each launch (the heartbeat would otherwise grow
+    # it forever), so keep the last session's copy: after a crash, the
+    # evidence is in crash.previous.log once the app is reopened.
     global _crash_log_file
-    _crash_log_file = open(Config.LOGS_DIR / "crash.log", "w", buffering=1, encoding="utf-8")
+    crash_log = Config.LOGS_DIR / "crash.log"
+    if crash_log.exists() and crash_log.stat().st_size > 0:
+        try:
+            os.replace(crash_log, Config.LOGS_DIR / "crash.previous.log")
+        except OSError:
+            pass  # another instance holds it open; overwrite as before
+    _crash_log_file = open(crash_log, "w", buffering=1, encoding="utf-8")
     faulthandler.enable(file=_crash_log_file)
     faulthandler.dump_traceback_later(300, repeat=True, file=_crash_log_file)
 

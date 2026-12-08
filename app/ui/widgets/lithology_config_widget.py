@@ -6,12 +6,20 @@ from PyQt6.QtWidgets import (
     QDoubleSpinBox, QAbstractItemView, QMessageBox, QGroupBox,
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QColor
+from PyQt6.QtGui import QPalette
 
 from app.controllers.lithology_controller import LithologyController
+from app.core.logging.manager import LogManager
+from app.ui.themes import mark_secondary_text, palette_color, shade
+
+logger = LogManager.get_logger("ui")
 
 _BASE_DEPTH_PADDING = 10_000.0   # extra depth added to the base layer
-_BASE_ROW_COLOR     = "#2a2a3a"  # slightly different shade for the base row
+
+
+def _dim_text_color():
+    """The theme's dimmed text colour, for read-only cells."""
+    return palette_color(QPalette.ColorRole.Text, QPalette.ColorGroup.Disabled)
 
 
 class LithologyConfigWidget(QWidget):
@@ -49,7 +57,8 @@ class LithologyConfigWidget(QWidget):
             "The bottom row is the base layer — it extends indefinitely."
         )
         info.setWordWrap(True)
-        info.setStyleSheet("color: grey; font-size: 11px;")
+        info.setStyleSheet("font-size: 11px;")
+        mark_secondary_text(info)
         group_layout.addWidget(info)
 
         # Layer table
@@ -114,7 +123,7 @@ class LithologyConfigWidget(QWidget):
             lith = combo.currentData()
             if lith is not None:
                 item = QTableWidgetItem(f"{lith['erodibility']:.3e}")
-                item.setForeground(QColor("#aaaaaa"))
+                item.setForeground(_dim_text_color())
                 item.setFlags(item.flags() & ~Qt.ItemFlag.ItemIsEditable)
                 self._table.setItem(row, 2, item)
 
@@ -128,13 +137,14 @@ class LithologyConfigWidget(QWidget):
         if is_base:
             base_item = QTableWidgetItem("∞  (base)")
             base_item.setFlags(base_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            base_item.setForeground(QColor("#666688"))
+            base_item.setForeground(_dim_text_color())
             self._table.setItem(row, 1, base_item)
-            # Shade the entire row slightly
+            # Shade the entire row slightly (darker in light mode, lighter in dark)
+            base_shade = shade(palette_color(QPalette.ColorRole.Base), 110)
             for col in range(self._table.columnCount()):
                 item = self._table.item(row, col)
                 if item:
-                    item.setBackground(QColor(_BASE_ROW_COLOR))
+                    item.setBackground(base_shade)
         else:
             spin = self._make_thickness_spin(thickness)
             self._table.setCellWidget(row, 1, spin)
@@ -242,7 +252,8 @@ class LithologyConfigWidget(QWidget):
         try:
             z0s = list(ast.literal_eval(str(data.get("z0s", "[10000.0]"))))
             ids = list(ast.literal_eval(str(data.get("ids", "[1]"))))
-        except Exception:
+        except (ValueError, SyntaxError, TypeError) as e:
+            logger.warning(f"Ignoring saved rock layers that couldn't be read: {e}")
             return
 
         if not z0s or not ids or len(z0s) != len(ids):

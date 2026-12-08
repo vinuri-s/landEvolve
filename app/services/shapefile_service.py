@@ -34,17 +34,20 @@ class ShapefileService:
         sidecars = glob.glob(glob.escape(stem) + ".*")
         if not sidecars:
             raise last_err
-        tmpdir = tempfile.mkdtemp(prefix="landevolve_shp_")
-        base = os.path.basename(stem)
-        local_shp = None
-        for sc in sidecars:
-            dst = os.path.join(tmpdir, base + os.path.splitext(sc)[1])
-            shutil.copy2(sc, dst)
-            if sc.lower().endswith(".shp"):
-                local_shp = dst
-        if local_shp is None:
-            raise last_err
-        return gpd.read_file(local_shp)
+        # read_file loads everything into memory, so the temp copy can be
+        # deleted as soon as it returns.
+        with tempfile.TemporaryDirectory(prefix="landevolve_shp_",
+                                         ignore_cleanup_errors=True) as tmpdir:
+            base = os.path.basename(stem)
+            local_shp = None
+            for sc in sidecars:
+                dst = os.path.join(tmpdir, base + os.path.splitext(sc)[1])
+                shutil.copy2(sc, dst)
+                if sc.lower().endswith(".shp"):
+                    local_shp = dst
+            if local_shp is None:
+                raise last_err
+            return gpd.read_file(local_shp)
 
     @staticmethod
     def load_shapefiles_as_geojson(file_paths: list[str]) -> list[str]:
@@ -97,23 +100,49 @@ class ShapefileService:
         return geojson_results
 
     @staticmethod
-    def get_geotiff_boundary_geojson(tiff_path: str) -> str | None:
+    def get_geotiff_boundary_geojson(tiff_path: str, max_dim: int = 1500) -> str | None:
         """
-        Builds a WGS84 GeoJSON polygon of a GeoTIFF's bounding box, so the
-        MapView can outline the DEM extent. Keeps rasterio/shapely/geopandas
-        out of the UI layer.
+        Builds a WGS84 GeoJSON outline of the area a GeoTIFF actually covers
+        -- the cells with data, so a clipped catchment shows its real shape
+        rather than its bounding box. A full rectangle of data still gives a
+        rectangle. Keeps rasterio/shapely/geopandas out of the UI layer.
+
+        Large rasters are read at most `max_dim` cells across for speed; the
+        outline is simplified by about one (read) cell so it isn't a stair
+        of pixel edges.
 
         Returns the GeoJSON string, or None if the file cannot be read.
         """
+        import numpy as np
         import rasterio
-        from shapely.geometry import box
+        from rasterio.enums import Resampling
+        from rasterio.features import shapes
+        from shapely.geometry import box, shape
+        from shapely.ops import unary_union
 
         with rasterio.open(tiff_path) as src:
-            bbox = box(*src.bounds)
-            gdf = gpd.GeoDataFrame({'geometry': [bbox]}, crs=src.crs)
+            crs = src.crs
+            scale = max(1.0, max(src.height, src.width) / max_dim)
+            out_shape = (max(1, round(src.height / scale)), max(1, round(src.width / scale)))
+            transform = src.transform * src.transform.scale(src.width / out_shape[1],
+                                                            src.height / out_shape[0])
+            data = src.read(1, out_shape=out_shape, resampling=Resampling.nearest,
+                            masked=True)
+            valid = ~np.ma.getmaskarray(data)
+            filled = np.ma.getdata(data)
+            if np.issubdtype(filled.dtype, np.floating):
+                valid &= np.isfinite(filled)
 
-            if gdf.crs and gdf.crs != "EPSG:4326":
-                gdf = gdf.to_crs("EPSG:4326")
+            if valid.all() or not valid.any():
+                geom = box(*src.bounds)
+            else:
+                parts = [shape(g) for g, v in shapes(valid.astype(np.uint8), mask=valid,
+                                                    transform=transform) if v == 1]
+                cell = max(abs(transform.a), abs(transform.e))
+                geom = unary_union(parts).simplify(cell, preserve_topology=True)
 
-            return gdf.to_json()
+        gdf = gpd.GeoDataFrame({'geometry': [geom]}, crs=crs)
+        if gdf.crs and gdf.crs != "EPSG:4326":
+            gdf = gdf.to_crs("EPSG:4326")
+        return gdf.to_json()
 

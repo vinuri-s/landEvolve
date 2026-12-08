@@ -39,9 +39,11 @@ def test_valid_inputs_give_full_settings(valid_inputs, warnings_shown):
     assert warnings_shown == []
 
 
-def test_creates_the_output_folder(valid_inputs, warnings_shown, tmp_path):
-    validate(valid_inputs)
-    assert (tmp_path / "out").is_dir()
+def test_keeps_the_output_folder_without_creating_it(valid_inputs, warnings_shown, tmp_path):
+    # Creating the folder is SimulationWindow's job, once validation passes.
+    settings = validate(valid_inputs)
+    assert settings[Keys.OUTPUT_BASE_DIR] == str(tmp_path / "out")
+    assert not (tmp_path / "out").exists()
 
 
 @pytest.mark.parametrize("changes, title", [
@@ -51,9 +53,13 @@ def test_creates_the_output_folder(valid_inputs, warnings_shown, tmp_path):
     ({"period_text": "abc"}, "Invalid Input"),
     ({"period_text": "0"}, "Invalid Input"),
     ({"time_step_text": "-5"}, "Invalid Input"),
+    ({"period_text": "inf"}, "Invalid Input"),
+    ({"time_step_text": "nan"}, "Invalid Input"),
+    ({"time_step_text": "2000"}, "Invalid Input"),
     ({"track_feature": True, "feature_shapefile": ""}, "Missing Data"),
 ], ids=["no-dem", "dem-missing", "no-output", "period-text", "period-zero",
-        "negative-step", "tracking-without-shapefile"])
+        "negative-step", "period-inf", "step-nan", "step-longer-than-period",
+        "tracking-without-shapefile"])
 def test_bad_inputs_warn_and_stop(valid_inputs, warnings_shown, changes, title):
     assert validate(valid_inputs, **changes) is None
     assert [w[0] for w in warnings_shown] == [title]
@@ -72,3 +78,24 @@ def test_bad_threshold_falls_back_to_default_with_warning(valid_inputs, warnings
                         first_effect_threshold_text=text)
     assert settings[Keys.FIRST_EFFECT_THRESHOLD] == 0.01
     assert len(warnings_shown) == 1
+
+
+def test_boundary_mode_defaults_to_catchment(valid_inputs, warnings_shown):
+    from app.core.constants import BoundaryModes
+    assert validate(valid_inputs)[Keys.BOUNDARY_MODE] == BoundaryModes.CATCHMENT
+    assert validate(valid_inputs, open_edges=True)[Keys.BOUNDARY_MODE] == BoundaryModes.OPEN
+
+
+@pytest.mark.parametrize("director", ["FlowDirectorMFD", "FlowDirectorDINF"])
+def test_multi_direction_routing_is_stopped_before_the_run(valid_inputs, warnings_shown, director):
+    flow = {ComponentDataKeys.COMPONENT: "FlowAccumulatorComponent",
+            ComponentDataKeys.PARAMS: {"flow_director": director}}
+    assert validate(valid_inputs, components_list=[flow, PROCESS]) is None
+    assert [w[0] for w in warnings_shown] == ["Unsupported Flow Routing"]
+
+
+def test_d8_routing_is_accepted(valid_inputs, warnings_shown):
+    flow = {ComponentDataKeys.COMPONENT: "FlowAccumulatorComponent",
+            ComponentDataKeys.PARAMS: {"flow_director": "FlowDirectorD8"}}
+    assert validate(valid_inputs, components_list=[flow, PROCESS]) is not None
+    assert warnings_shown == []

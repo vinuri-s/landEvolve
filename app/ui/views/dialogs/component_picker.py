@@ -4,7 +4,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 
 from app.controllers.component_controller import ComponentController
-from app.ui.themes import mark_secondary_text
+from app.ui.themes import card_list_style, mark_secondary_text
 from app.ui.widgets.badge import make_badge
 
 
@@ -34,12 +34,7 @@ class ComponentTypePickerDialog(QDialog):
         self.list_widget = QListWidget()
         self.list_widget.setSpacing(2)
         self.list_widget.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.list_widget.setStyleSheet(
-            "QListWidget { border: 1px solid #555555; border-radius: 6px; }"
-            "QListWidget::item { border-bottom: 1px solid #444444; }"
-            "QListWidget::item:hover { background: #3F3F3F; }"
-            "QListWidget::item:selected { background: #2A82DA; }"
-        )
+        self.list_widget.setStyleSheet(card_list_style())
         layout.addWidget(self.list_widget)
 
         for component in components:

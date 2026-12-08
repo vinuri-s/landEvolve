@@ -27,8 +27,19 @@ class SimulationController:
     def get_geotiff_bounds(self, tiff_path):
         return self.sim_service.get_geotiff_bounds(tiff_path)
 
-    def generate_3d_model(self, input_tiff, final_tiff_path, html_output, vmin=None, vmax=None, force_diff_mode=False, remove_uplift=False):
-        return self.sim_service.generate_3d_model(input_tiff, final_tiff_path, html_output, vmin=vmin, vmax=vmax, force_diff_mode=force_diff_mode, remove_uplift=remove_uplift)
+    def run_has_uplift(self, output_dir):
+        return self.sim_service.run_has_uplift(output_dir)
 
-    def regenerate_2d_difference_map(self, diff_tif_path, output_png_path, vmin=None, vmax=None, scaling="linear"):
-        return self.sim_service.regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=vmin, vmax=vmax, scaling=scaling)
+    def generate_3d_for_run(self, output_dir, vmin=None, vmax=None, force_diff_mode=False, remove_uplift=False):
+        return self.sim_service.generate_3d_for_run(output_dir, vmin=vmin, vmax=vmax, force_diff_mode=force_diff_mode, remove_uplift=remove_uplift)
+
+    def regenerate_run_difference_map(self, output_dir, png_path, geomorphic=False, vmin=None, vmax=None, scaling="linear"):
+        return self.sim_service.regenerate_run_difference_map(output_dir, png_path, geomorphic=geomorphic,
+                                                              vmin=vmin, vmax=vmax, scaling=scaling)
+
+    def prepare_output_folder(self, output_dir):
+        """Creates the run's output folder; raises OSError if it can't."""
+        self.sim_service.prepare_output_folder(output_dir)
+
+    def result_file_exists(self, path):
+        return self.sim_service.result_file_exists(path)

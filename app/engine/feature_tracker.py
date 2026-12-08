@@ -10,6 +10,11 @@ import tempfile
 import matplotlib.pyplot as plt
 import pandas as pd
 
+from app.core.constants import SimulationDefaults
+from app.core.logging.manager import LogManager
+
+logger = LogManager.get_logger("engine")
+
 
 def _read_vector_robust(path):
     """Read a vector file via pyogrio, then fiona, then a local-copy retry.
@@ -22,23 +27,26 @@ def _read_vector_robust(path):
     for kwargs in ({}, {"engine": "fiona"}):
         try:
             return gpd.read_file(path, **kwargs)
-        except Exception as e:
+        except Exception as e:  # try the next reader, then a local copy
+            logger.warning(f"FeatureTracker: reading {path} with "
+                           f"{kwargs.get('engine', 'the default engine')} failed: {e}")
             last_err = e
     stem = os.path.splitext(path)[0]
     sidecars = glob.glob(glob.escape(stem) + ".*")
     if not sidecars:
         raise last_err
-    tmpdir = tempfile.mkdtemp(prefix="landevolve_shp_")
-    base = os.path.basename(stem)
-    local_shp = None
-    for sc in sidecars:
-        dst = os.path.join(tmpdir, base + os.path.splitext(sc)[1])
-        shutil.copy2(sc, dst)
-        if sc.lower().endswith(".shp"):
-            local_shp = dst
-    if local_shp is None:
-        raise last_err
-    return gpd.read_file(local_shp)
+    # read_file loads everything into memory, so the copy can go afterwards.
+    with tempfile.TemporaryDirectory(prefix="landevolve_shp_") as tmpdir:
+        base = os.path.basename(stem)
+        local_shp = None
+        for sc in sidecars:
+            dst = os.path.join(tmpdir, base + os.path.splitext(sc)[1])
+            shutil.copy2(sc, dst)
+            if sc.lower().endswith(".shp"):
+                local_shp = dst
+        if local_shp is None:
+            raise last_err
+        return gpd.read_file(local_shp)
 
 
 class FeatureTracker:
@@ -64,7 +72,7 @@ class FeatureTracker:
 
     def _init_mask(self):
         if not os.path.exists(self.shapefile_path):
-            print(f"FeatureTracker: Shapefile not found at {self.shapefile_path}")
+            logger.warning(f"FeatureTracker: Shapefile not found at {self.shapefile_path}")
             return
             
         try:
@@ -91,10 +99,13 @@ class FeatureTracker:
                 if not geom.is_valid:
                     try:
                         geom = make_valid(geom)
-                    except Exception:
+                    except Exception as e:
+                        logger.warning(f"FeatureTracker: make_valid failed ({e}); trying buffer(0).")
                         try:
                             geom = geom.buffer(0)
-                        except Exception:
+                        except Exception as e2:
+                            logger.warning(f"FeatureTracker: skipping an invalid geometry "
+                                           f"that could not be repaired ({e2}).")
                             continue
                 if geom is not None and not geom.is_empty:
                     geometries.append(geom)
@@ -110,12 +121,24 @@ class FeatureTracker:
                 ).flatten()
 
                 if not np.any(self.mask):
-                    print("FeatureTracker: Warning, mask is empty. Feature is likely outside the grid.")
+                    logger.warning("FeatureTracker: mask is empty. Feature is likely outside the grid.")
                     self.mask = None
             else:
-                print("FeatureTracker: Warning, no usable geometries in the shapefile.")
-        except Exception as e:
-            print(f"FeatureTracker Initialization Error: {e}")
+                logger.warning("FeatureTracker: no usable geometries in the shapefile.")
+        except Exception as e:  # tracking is optional; the run continues without it
+            logger.error(f"FeatureTracker initialization error: {e}", exc_info=True)
+
+    def exclude_cells(self, cells):
+        """Drop cells (a flat boolean array over the grid, e.g. NoData) from
+        the feature, so a polygon that overlaps the edge of the DEM never
+        mixes the NoData sentinel into its statistics. Leaves `mask` as None
+        if nothing usable remains."""
+        if self.mask is None:
+            return
+        self.mask = self.mask & ~np.asarray(cells, dtype=bool).ravel()
+        if not np.any(self.mask):
+            logger.warning("FeatureTracker: the feature only covers NoData cells.")
+            self.mask = None
 
     def record_step(self, time, elevation_array, uplift=None):
         """Records the metrics of the masked area for a given time step.
@@ -166,7 +189,7 @@ class FeatureTracker:
             "Max Abs Change (m)": round(max_abs_change, 6),
         })
 
-    def compute_first_effect(self, threshold=0.01):
+    def compute_first_effect(self, threshold=SimulationDefaults.FIRST_EFFECT_THRESHOLD):
         """Find the first time the feature's peak geomorphic change crosses
         `threshold` (m). Linearly interpolates between the bracketing steps for a
         crossing time finer than the timestep. Returns a dict (also stored on
@@ -211,7 +234,8 @@ class FeatureTracker:
         }
         return self.first_effect
 
-    def export(self, output_dir, first_effect_threshold=0.01, cell_area=None):
+    def export(self, output_dir, first_effect_threshold=SimulationDefaults.FIRST_EFFECT_THRESHOLD,
+               cell_area=None):
         """Exports the tracked history to a CSV and generates the tracking plot.
 
         Detects the *first effect* (first time the feature's geomorphic change

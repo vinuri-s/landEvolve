@@ -12,25 +12,23 @@ given landscape or component selection, it logs and returns None instead of
 raising, so a partial result set never breaks a simulation run.
 """
 
+import os
+from functools import partial
+
 import numpy as np
 import matplotlib.pyplot as plt
-from matplotlib.colors import LightSource
+from matplotlib.colors import LinearSegmentedColormap
 from scipy import ndimage
 
-from app.engine.map_axes import apply_map_axes
+from app.core.constants import SimulationDefaults
+from app.core.logging.manager import LogManager
+from app.engine.io import save_geotiff, symmetric_limit, titled
+from app.engine.map_axes import apply_map_axes, draw_hillshade
 
+logger = LogManager.get_logger("engine")
 
-def _hillshade_underlay(ax, elevation, shape):
-    """Draw a grayscale shaded-relief underlay of `elevation` on `ax`, same
-    sun-angle convention as plot_topography/plot_difference in io.py, so
-    analysis plots read in their topographic context instead of floating on
-    a flat background. Caller draws its actual data semi-transparently on
-    top of this."""
-    z = np.asarray(elevation, dtype=float).reshape(shape)
-    ls = LightSource(azdeg=315, altdeg=45)
-    hs = ls.hillshade(np.nan_to_num(z, nan=np.nanmin(z) if np.isfinite(z).any() else 0.0),
-                       vert_exag=2.0)
-    ax.imshow(hs, cmap="gray")
+# Analysis plots use a slightly smaller title than the maps in io.py.
+_titled = partial(titled, fontsize=13, sub_fontsize=9)
 
 
 def _dilate_mask(mask):
@@ -49,15 +47,6 @@ def _dilate_mask(mask):
     return out
 
 
-def _titled(ax, main, sub):
-    """Bold title plus a small italic caption that says, in one line, what the
-    plot is actually showing (e.g. the quantity, or that tectonic uplift has
-    been removed)."""
-    ax.set_title(main, fontsize=13, fontweight="bold", pad=22)
-    ax.text(0.5, 1.0, sub, transform=ax.transAxes, ha="center", va="bottom",
-            fontsize=9, color="0.40", style="italic")
-
-
 # -----------------------------------------------------------------------------
 # Array-based plots (no grid required)
 # -----------------------------------------------------------------------------
@@ -70,23 +59,35 @@ def plot_sediment_flux(snapshots, times, cell_area, output_path, uplift_removed=
         if not snapshots or not times:
             return None
 
-        eroded, deposited, net = [], [], []
+        eroded, deposited = [], []
         for snap in snapshots:
             a = np.asarray(snap, dtype=float)
             a = a[~np.isnan(a)]
             eroded.append(float(-np.sum(a[a < 0]) * cell_area))   # positive volume
             deposited.append(float(np.sum(a[a > 0]) * cell_area))
-            net.append(float(np.sum(a) * cell_area))
+        # What isn't laid down again inside the area has left it through the
+        # outlet / open edges: the load passed on to whatever lies downstream.
+        washed_out = [e - d for e, d in zip(eroded, deposited)]
+
+        # Plain units instead of matplotlib's "1e8" offset: million m³ for a
+        # basin, thousand m³ for a small area, m³ otherwise.
+        peak = max(max(eroded, default=0.0), max(deposited, default=0.0))
+        scale, unit = ((1e6, "million m³") if peak >= 1e6
+                       else (1e3, "thousand m³") if peak >= 1e3 else (1.0, "m³"))
+        eroded = [v / scale for v in eroded]
+        deposited = [v / scale for v in deposited]
+        washed_out = [v / scale for v in washed_out]
 
         fig, ax = plt.subplots(figsize=(10, 6))
-        ax.plot(times, deposited, label="Material laid down (deposited)", color="#2166ac", lw=2)
         ax.plot(times, eroded, label="Material removed (eroded)", color="#b2182b", lw=2)
-        ax.plot(times, net, label="Net change (laid down − removed)", color="#000000", lw=1.5, ls="--")
+        ax.plot(times, deposited, label="Material laid down (deposited)", color="#2166ac", lw=2)
+        ax.plot(times, washed_out, label="Washed out of the area (removed − laid down)",
+                color="#000000", lw=1.8, ls="--")
         ax.axhline(0, color="#999999", lw=0.8)
         ax.set_xlabel("Years since the start")
-        ax.set_ylabel("Volume (m³)")
+        ax.set_ylabel(f"Volume ({unit})")
         _titled(ax, "Sediment Budget Over Time",
-                "Total volume of material removed and laid down since the start"
+                "Material removed, laid down again, and washed out downstream since the start"
                 + (" — tectonic uplift removed" if uplift_removed else ""))
         ax.legend()
         ax.grid(alpha=0.3)
@@ -95,7 +96,7 @@ def plot_sediment_flux(snapshots, times, cell_area, output_path, uplift_removed=
         plt.close()
         return output_path
     except Exception as e:
-        print(f"Sediment flux plot failed: {e}")
+        logger.error(f"Sediment flux plot failed: {e}", exc_info=True)
         return None
 
 
@@ -109,8 +110,8 @@ def refresh_drainage(grid, flow_director="FlowDirectorSteepest"):
 
     Mirrors the simulation loop's routing: the SAME flow_director the run was
     actually configured with (the caller must pass this through -- it
-    defaults to FlowDirectorSteepest/D4 only because that's this app's own
-    default when nothing else was configured) plus a Barnes priority-flood
+    defaults to FlowDirectorSteepest/D4 only because that's what Landlab's
+    FlowAccumulator uses when no flow_director was configured) plus a Barnes priority-flood
     pass (LakeMapperBarnes) that reroutes flow across internal depressions,
     so the drainage-based plots aren't distorted by pits even when the input
     DEM wasn't hydrologically filled. Passing a *different* flow_director
@@ -148,7 +149,7 @@ def refresh_drainage(grid, flow_director="FlowDirectorSteepest"):
         ).run_one_step()
         return True
     except Exception as e:
-        print(f"Drainage refresh failed: {e}")
+        logger.error(f"Drainage refresh failed: {e}", exc_info=True)
         return False
 
 
@@ -196,14 +197,12 @@ def plot_drainage_network(grid, output_path, channel_percentile=98.0, reference_
     """
     try:
         if "drainage_area" not in grid.at_node:
-            print("Drainage network skipped: no drainage_area field.")
+            logger.info("Drainage network skipped: no drainage_area field.")
             return None
 
         area = np.asarray(grid.at_node["drainage_area"], dtype=float).reshape(grid.shape)
 
         if reference_tif is not None:
-            import os
-            from app.engine.io import save_geotiff
             tif_path = os.path.splitext(output_path)[0] + ".tif"
             save_geotiff(tif_path, area, reference_tif)
 
@@ -220,8 +219,7 @@ def plot_drainage_network(grid, output_path, channel_percentile=98.0, reference_
         # trying to update grid state through a reshaped view of it.
         boundary = np.array(grid.status_at_node != grid.BC_NODE_IS_CORE).reshape(grid.shape)
         boundary_ring = _dilate_mask(boundary)
-        logarea = logarea.astype(float)
-        logarea[boundary_ring] = np.nan
+        logarea[boundary_ring] = np.nan  # logarea is a fresh float64 array
 
         finite = logarea[np.isfinite(logarea)]
         if finite.size:
@@ -243,12 +241,28 @@ def plot_drainage_network(grid, output_path, channel_percentile=98.0, reference_
 
             logarea[~channel_mask] = np.nan
 
+            # Thicken the biggest rivers (top 30% of channel cells by area)
+            # by one cell, so the main stem reads at a glance instead of
+            # being a 1-pixel thread like every small tributary.
+            big_vals = logarea[channel_mask]
+            if big_vals.size:
+                big_cut = float(np.percentile(big_vals, 70))
+                big = np.where(channel_mask & (logarea >= big_cut), logarea, -np.inf)
+                cross = ndimage.generate_binary_structure(2, 1)
+                widened = ndimage.grey_dilation(big, footprint=cross)
+                add = ~channel_mask & np.isfinite(widened) & ~boundary_ring
+                logarea[add] = widened[add]
+
         fig, ax = plt.subplots(figsize=(12, 8))
-        _hillshade_underlay(ax, grid.at_node["topographic__elevation"], grid.shape)
-        cmap = plt.get_cmap("cubehelix_r").copy()
+        # Pale relief so the streams, not the shading, carry the map.
+        draw_hillshade(ax, grid.at_node["topographic__elevation"], grid.shape, light=True)
+        # Mid to dark blues only: the palest blues would vanish on the
+        # light background.
+        blues = plt.get_cmap("Blues")
+        cmap = LinearSegmentedColormap.from_list("streams", blues(np.linspace(0.45, 1.0, 256)))
         cmap.set_bad(alpha=0.0)  # let the hillshade underlay show through off-channel
-        im = ax.imshow(logarea, cmap=cmap)
-        fig.colorbar(im, ax=ax, label="Upstream area draining here, log₁₀(m²) — darker = bigger stream")
+        im = ax.imshow(logarea, cmap=cmap, interpolation="nearest")
+        fig.colorbar(im, ax=ax, label="Upstream area draining here, log₁₀(m²) — darker, thicker = bigger stream")
         _titled(ax, "Drainage Network",
                 "Where water gathers into streams and rivers at the end of the run "
                 f"(top {100 - channel_percentile:g}% of cells by upstream area)")
@@ -258,32 +272,46 @@ def plot_drainage_network(grid, output_path, channel_percentile=98.0, reference_
         plt.close()
         return output_path
     except Exception as e:
-        print(f"Drainage network plot failed: {e}")
+        logger.error(f"Drainage network plot failed: {e}", exc_info=True)
         return None
 
 
-def _detect_change_events(snapshots, times, shape, threshold):
-    """Find the first and biggest geomorphic-change events in the snapshot stack.
+def _detect_change_events(snapshots, times, shape, threshold, mask=None):
+    """Find the first and biggest geomorphic-change events in the snapshots.
 
     snapshots: list of Δz arrays (elevation - initial), one per time. The first
                is the all-zero baseline.
+    mask: optional boolean array (any shape with the grid's size); cells
+          outside it are ignored, as if they were NaN.
     Returns ``(first, biggest)`` dicts (each: time, row, col, value) in full-grid
     pixel space, or ``(None, None)`` if nothing crosses the threshold.
+
+    Works one snapshot at a time (no stacked copy of the whole run), so memory
+    stays at a few grids however many snapshots there are.
     """
     if not snapshots or len(snapshots) < 2:
         return None, None
 
-    stack = np.stack([np.asarray(s, dtype=float).reshape(shape) for s in snapshots])
-    absstack = np.abs(np.nan_to_num(stack, nan=0.0))
+    keep = None if mask is None else np.asarray(mask, dtype=bool).reshape(shape)
+
+    def frame(f):
+        """(raw Δz, |Δz| with NaN/outside-mask as 0) for snapshot f."""
+        raw = np.asarray(snapshots[f], dtype=float).reshape(shape)
+        if keep is not None:
+            raw = np.where(keep, raw, np.nan)
+        return raw, np.abs(np.nan_to_num(raw, nan=0.0))
+
     threshold = max(float(threshold), 0.0)
 
     first = None
+    _, prev_abs = frame(0)
     for f in range(1, len(snapshots)):
-        crossed = absstack[f] >= threshold if threshold > 0 else absstack[f] > 0
+        raw, cur_abs = frame(f)
+        crossed = cur_abs >= threshold if threshold > 0 else cur_abs > 0
         if np.any(crossed):
-            masked = np.where(crossed, absstack[f], -np.inf)
+            masked = np.where(crossed, cur_abs, -np.inf)
             r, c = np.unravel_index(int(np.argmax(masked)), masked.shape)
-            v_now, v_prev = absstack[f, r, c], absstack[f - 1, r, c]
+            v_now, v_prev = cur_abs[r, c], prev_abs[r, c]
             # frac clamped to [0, 1] so a near-duplicate v_now/v_prev (float
             # rounding) can't extrapolate cross_t outside [times[f-1], times[f]].
             if threshold > 0 and v_now != v_prev:
@@ -293,27 +321,32 @@ def _detect_change_events(snapshots, times, shape, threshold):
             else:
                 cross_t = times[f]
             first = {"time": float(max(cross_t, 0.0)), "row": int(r), "col": int(c),
-                     "value": float(stack[f, r, c])}
+                     "value": float(raw[r, c])}
             break
+        prev_abs = cur_abs
 
     if first is None:
         return None, None
 
-    final_abs = absstack[-1]
+    final_raw, final_abs = frame(len(snapshots) - 1)
     r, c = np.unravel_index(int(np.argmax(final_abs)), final_abs.shape)
     begin_t = times[-1]
     for f in range(1, len(snapshots)):
-        if absstack[f, r, c] >= threshold:
+        v = float(np.asarray(snapshots[f]).reshape(shape)[r, c])
+        if keep is not None and not keep[r, c]:
+            v = 0.0
+        if abs(np.nan_to_num(v, nan=0.0)) >= threshold:
             begin_t = times[f]
             break
     biggest = {"time": float(begin_t), "row": int(r), "col": int(c),
-               "value": float(stack[-1, r, c])}
+               "value": float(final_raw[r, c])}
     return first, biggest
 
 
 def plot_change_events_map(snapshots, times, shape, output_path,
-                           input_tiff=None, change_threshold=0.01, uplift_removed=False,
-                           elevation=None, cell_size=None):
+                           input_tiff=None,
+                           change_threshold=SimulationDefaults.FIRST_EFFECT_THRESHOLD,
+                           uplift_removed=False, elevation=None, cell_size=None):
     """Static map of cumulative erosion/deposition with the *first* and *biggest*
     elevation-change events marked. Annotates each with when it happened, the
     change magnitude, and its location (easting/northing if the input GeoTIFF is
@@ -325,14 +358,14 @@ def plot_change_events_map(snapshots, times, shape, output_path,
     try:
         first, biggest = _detect_change_events(snapshots, times, shape, change_threshold)
         if first is None:
-            print("Change-events map skipped: no change crossed the threshold.")
+            logger.info("Change-events map skipped: no change crossed the threshold.")
             return None
 
         final = np.asarray(snapshots[-1], dtype=float).reshape(shape)
 
         # Resolve pixel (row, col) -> world (easting, northing) + CRS label.
         to_world, crs_label = None, None
-        if input_tiff and __import__("os").path.exists(input_tiff):
+        if input_tiff and os.path.exists(input_tiff):
             try:
                 import rasterio
                 with rasterio.open(input_tiff) as src:
@@ -363,7 +396,9 @@ def plot_change_events_map(snapshots, times, shape, output_path,
                     def to_world(row, col):
                         e, n = transform * (col + 0.5, row + 0.5)
                         return float(e), float(n)
-            except Exception:
+            except Exception as e:  # fall back to row/col labels
+                logger.warning(f"Change-events map: could not read coordinates from "
+                               f"{input_tiff} ({e}); labelling by grid row/col.")
                 to_world, crs_label = None, None
 
         def location(ev):
@@ -372,14 +407,12 @@ def plot_change_events_map(snapshots, times, shape, output_path,
                 return f"E {e:,.0f}, N {n:,.0f}"
             return f"row {ev['row']}, col {ev['col']}"
 
-        scale = float(np.nanpercentile(np.abs(final), 99))
-        if np.isnan(scale) or scale == 0:
-            scale = 1.0
+        scale = symmetric_limit(final)
 
         fig, ax = plt.subplots(figsize=(12, 8))
         draped = elevation is not None
         if draped:
-            _hillshade_underlay(ax, elevation, shape)
+            draw_hillshade(ax, elevation, shape)
         im = ax.imshow(final, cmap="RdBu", vmin=-scale, vmax=scale,
                        alpha=0.6 if draped else 1.0)
         fig.colorbar(im, ax=ax, label="Change in ground height (m)  —  red: lowered, blue: raised")
@@ -422,7 +455,7 @@ def plot_change_events_map(snapshots, times, shape, output_path,
         plt.close()
         return output_path
     except Exception as e:
-        print(f"Change-events map failed: {e}")
+        logger.error(f"Change-events map failed: {e}", exc_info=True)
         return None
 
 
@@ -435,18 +468,16 @@ def plot_soil_thickness(grid, output_path, reference_tif=None):
     GeoTIFF alongside the PNG, for GIS use."""
     try:
         if "soil__depth" not in grid.at_node:
-            print("Soil thickness skipped: no soil__depth field.")
+            logger.info("Soil thickness skipped: no soil__depth field.")
             return None
 
-        depth = np.asarray(grid.at_node["soil__depth"], dtype=float).reshape(grid.shape)
+        # np.array copies, so blanking the boundary never touches the grid field.
+        depth = np.array(grid.at_node["soil__depth"], dtype=float).reshape(grid.shape)
 
         boundary = (grid.status_at_node != grid.BC_NODE_IS_CORE).reshape(grid.shape)
-        depth = depth.astype(float)
         depth[boundary] = np.nan
 
         if reference_tif is not None:
-            import os
-            from app.engine.io import save_geotiff
             tif_path = os.path.splitext(output_path)[0] + ".tif"
             save_geotiff(tif_path, depth, reference_tif)
 
@@ -456,7 +487,7 @@ def plot_soil_thickness(grid, output_path, reference_tif=None):
             vmax = 1.0
 
         fig, ax = plt.subplots(figsize=(12, 8))
-        _hillshade_underlay(ax, grid.at_node["topographic__elevation"], grid.shape)
+        draw_hillshade(ax, grid.at_node["topographic__elevation"], grid.shape)
         cmap = plt.get_cmap("YlOrBr").copy()
         cmap.set_bad(alpha=0.0)
         im = ax.imshow(depth, cmap=cmap, vmin=0, vmax=vmax, alpha=0.75)
@@ -469,7 +500,7 @@ def plot_soil_thickness(grid, output_path, reference_tif=None):
         plt.close()
         return output_path
     except Exception as e:
-        print(f"Soil thickness plot failed: {e}")
+        logger.error(f"Soil thickness plot failed: {e}", exc_info=True)
         return None
 
 
@@ -480,18 +511,10 @@ _MIN_PATH_CELLS = 10
 
 
 def _single_receivers(grid):
-    """One downstream receiver per node, even for multi-direction routers
-    (MFD/DINF store several receivers + proportions per node: take the one
-    receiving the largest share)."""
-    rec = np.asarray(grid.at_node["flow__receiver_node"])
-    if rec.ndim == 2:
-        props = grid.at_node.get("flow__receiver_proportions")
-        if props is not None:
-            pick = np.argmax(np.asarray(props), axis=1)
-        else:
-            pick = np.zeros(rec.shape[0], dtype=int)
-        rec = rec[np.arange(rec.shape[0]), pick]
-    return rec.astype(int)
+    """The downstream receiver of every node. Runs only use single-direction
+    routing (D8 / steepest descent; multi-direction routers are refused
+    before a run), so there is exactly one per node."""
+    return np.asarray(grid.at_node["flow__receiver_node"]).astype(int)
 
 
 def main_flow_path(grid, valid=None):
@@ -598,8 +621,15 @@ def _profile_panels(fig, gs_top, gs_bot, dist_m, z_series, labels, change, title
     ax = fig.add_subplot(gs_top)
     axc = fig.add_subplot(gs_bot, sharex=ax)
     x = dist_m / 1000.0 if use_km else dist_m
-    styles = [dict(color="0.55", ls="--", lw=1.6), dict(color="#8c6d31", lw=1.3, alpha=0.9),
-              dict(color="black", lw=2.0)]
+    # Start / halfway / end are layered wide-to-thin (pale grey under
+    # orange under purple). Over a whole basin the change is only metres
+    # against hundreds of metres of relief, so the lines mostly coincide;
+    # stacked like this all three stay visible there, and they separate
+    # where the ground really changed. Colour-blind safe and clear of the
+    # red/blue erosion and deposition fills; drawn above the fills.
+    styles = [dict(color="#bdbdbd", lw=5.0, solid_capstyle="round", zorder=3),
+              dict(color="#E69F00", lw=2.6, zorder=4),
+              dict(color="#5E2A84", lw=1.1, zorder=5)]
     for z, lab, st in zip(z_series, labels, styles):
         ax.plot(x, z, label=lab, **st)
     z0, z1 = z_series[0], z_series[-1]
@@ -648,7 +678,7 @@ def plot_change_profiles(grid, terrain_snapshots, times, output_path,
         import matplotlib.gridspec as gridspec
 
         if not terrain_snapshots or "flow__receiver_node" not in grid.at_node:
-            print("Profile plot skipped: no snapshots or no flow routing.")
+            logger.info("Profile plot skipped: no snapshots or no flow routing.")
             return None
 
         shape = grid.shape
@@ -670,7 +700,7 @@ def plot_change_profiles(grid, terrain_snapshots, times, output_path,
         cross = _cross_section(chg.reshape(shape), valid.reshape(shape),
                                _single_receivers(grid), dx, dy, candidates=~edge_ring)
         if not path_ok and cross is None:
-            print("Profile plot skipped: no usable flow path or cross-section.")
+            logger.info("Profile plot skipped: no usable flow path or cross-section.")
             return None
 
         use_km = max(ncols * dx, nrows * dy) >= 2000.0
@@ -684,7 +714,7 @@ def plot_change_profiles(grid, terrain_snapshots, times, output_path,
 
         # Locator map
         ax_map = fig.add_subplot(outer[0])
-        _hillshade_underlay(ax_map, z1, shape)
+        draw_hillshade(ax_map, z1, shape)
         if path_ok:
             pr, pc = np.divmod(path, ncols)
             ax_map.plot(pc, pr, color="#1f77b4", lw=2.6, label="Main flow path")
@@ -738,5 +768,5 @@ def plot_change_profiles(grid, terrain_snapshots, times, output_path,
         plt.close()
         return output_path
     except Exception as e:
-        print(f"Profile plot failed: {e}")
+        logger.error(f"Profile plot failed: {e}", exc_info=True)
         return None

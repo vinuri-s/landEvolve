@@ -14,6 +14,14 @@ from app.data.models import (
     Component, ComponentParam, Lithology, VegetationClass,
 )
 
+# Single-direction routing only: Landlab's SPACE erosion components and the
+# depression filler refuse route-to-multiple methods (MFD, D-infinity).
+SUPPORTED_FLOW_DIRECTORS = 'FlowDirectorSteepest|FlowDirectorD8'
+FLOW_DIRECTOR_DESCRIPTION = (
+    'How water flow direction is determined across the grid. Steepest sends '
+    'water to one of 4 neighbours; D8 to one of 8, which gives smoother, more '
+    'natural channels on cones and other smooth slopes.')
+
 COMPONENTS = [
     {'id': 6, 'name': 'FlowAccumulatorComponent', 'display_name': 'Water Flow Routing',
      'description': "Figures out which way water flows and how much collects in each spot. Both Erosion processes need this to run.",
@@ -36,7 +44,7 @@ COMPONENTS = [
 ]
 
 COMPONENT_PARAMS = [
-    {'id': 1, 'component_id': 6, 'key': 'flow_director', 'type': 'QComboBox', 'validation': 'FlowDirectorSteepest|FlowDirectorD8|FlowDirectorDINF|FlowDirectorMFD', 'default_value': 'FlowDirectorSteepest', 'display_name': 'Flow routing method', 'units': '', 'description': 'How water flow direction is determined across the grid.'},
+    {'id': 1, 'component_id': 6, 'key': 'flow_director', 'type': 'QComboBox', 'validation': SUPPORTED_FLOW_DIRECTORS, 'default_value': 'FlowDirectorD8', 'display_name': 'Flow routing method', 'units': '', 'description': FLOW_DIRECTOR_DESCRIPTION},
     {'id': 2, 'component_id': 6, 'key': 'runoff_rate', 'type': 'QDoubleSpinBox', 'validation': '0.0|1000.0|0.1', 'default_value': '1.0', 'display_name': 'Runoff rate', 'units': 'm/yr', 'description': 'Water input per unit area per time (effective rainfall/runoff). River discharge = rate x upstream area. Default 1.'},
     {'id': 25, 'component_id': 8, 'key': 'K_sed', 'type': 'QDoubleSpinBox', 'validation': '1e-12|1e-1|1e-6', 'default_value': '1e-4', 'display_name': 'Sediment erodibility', 'units': 'coefficient', 'description': 'How easily loose sediment is eroded — higher erodes faster.'},
     {'id': 26, 'component_id': 8, 'key': 'K_br', 'type': 'LithologyComboBox', 'validation': '1e-12|1e-1|1e-6', 'default_value': '1e-6', 'display_name': 'Bedrock erodibility', 'units': 'coefficient', 'description': 'How easily bedrock is eroded — higher erodes faster.'},
@@ -147,7 +155,8 @@ def backfill_component_metadata(session):
     risk of overwriting a user's own edits to a component's `description`.
     Safe to call even on a fully fresh (already-seeded-with-the-new-columns)
     database -- there, every row already has `display_name` set and this is
-    a no-op.
+    a no-op. Also removes flow routing options older versions offered that
+    no run can use (MFD, D-infinity).
     """
     by_name = {r["name"]: r for r in COMPONENTS}
     changed = False
@@ -159,6 +168,18 @@ def backfill_component_metadata(session):
         comp.prerequisite_badge = r.get("prerequisite_badge")
         comp.prerequisite_tooltip = r.get("prerequisite_tooltip")
         changed = True
+
+    # Databases seeded by older versions offered MFD and D-infinity routing,
+    # which crash every run (see SUPPORTED_FLOW_DIRECTORS); drop them.
+    for param in session.query(ComponentParam).filter(ComponentParam.label == "flow_director").all():
+        if param.validation != SUPPORTED_FLOW_DIRECTORS and (
+                "MFD" in (param.validation or "") or "DINF" in (param.validation or "")):
+            param.validation = SUPPORTED_FLOW_DIRECTORS
+            param.description = FLOW_DIRECTOR_DESCRIPTION
+            # The old shipped default (Steepest, 4 directions) moves to D8
+            # with the options; any other unsupported default does too.
+            param.default_value = "FlowDirectorD8"
+            changed = True
 
     if changed:
         session.commit()

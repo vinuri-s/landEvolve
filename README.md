@@ -31,13 +31,14 @@ python main.py
 
 Every field in *Input Setup*, the process picker, and each process's own parameters has a small **ⓘ** info icon — hover it for a plain-language explanation.
 
-1. **Browse for an input DEM** in *Input Setup*. The *Location Preview* map centres on it and shows its size, resolution, CRS, and elevation range.
-2. **Set the run length**: *Total Duration* and *Time Step* (`dt`).
-3. *(Optional)* Enable **Track Interested Landscape Feature** and supply a polygon shapefile to monitor a specific area — see below.
-4. **Select earth surface processes**: click **+ Add Process** and pick from the 8 available — e.g. *Water Flow Routing*, *Erosion & Sediment Transport*, *Hillslope Soil Creep*, *Rainfall & Runoff*, *Vegetation Cover*, *Rock Layers*, *Tectonic Uplift*. *Water Flow Routing* is flagged **Required**, since the Erosion processes need it to run.
-5. **Choose an output folder** — its own step at the end of setup. Each run writes to a numbered `simulation_<N>/` subfolder there.
-6. **Run Simulation** — runs on a background thread, so the UI stays responsive.
-7. **Explore results**: 2D maps, 3D map, Terrain Evolution, Erosion Timeline, Feature Tracking Map (if used), and Analysis plots.
+1. **Browse for an input DEM** in *Input Setup*. The *Location Preview* map centres on it and shows its size, resolution (in the CRS's own unit: m, ft or degrees), CRS, and elevation range. If the DEM has no usable coordinate system, the map isn't moved and a short note says its location is unknown; it can still be simulated.
+2. **Set the run length**: *Total Duration* and *Time Step* (`dt`). If the duration isn't a whole number of steps, the last step is shortened so the run covers exactly the duration you entered.
+3. **Choose where water leaves the map** (*Water Leaves Through*): *One outlet* for a river basin or catchment clipped with NoData outside it, or *Every edge* for a whole mountain or any area that drains in several directions.
+4. *(Optional)* Enable **Track Interested Landscape Feature** and supply a polygon shapefile to monitor a specific area — see below.
+5. **Select earth surface processes**: click **+ Add Process** and pick from the 8 available — e.g. *Water Flow Routing*, *Erosion & Sediment Transport*, *Hillslope Soil Creep*, *Rainfall & Runoff*, *Vegetation Cover*, *Rock Layers*, *Tectonic Uplift*. *Water Flow Routing* is flagged **Required**, since the Erosion processes need it to run.
+6. **Choose an output folder** — its own step at the end of setup. Each run writes to a numbered `simulation_<N>/` subfolder there.
+7. **Run Simulation** — runs on a background thread, so the UI stays responsive.
+8. **Explore results**: 2D Visualization, 3D Visualization, Terrain Evolution, Erosion Timeline, Feature Tracking Map (if used), and Analysis Plots. A one-line summary of how much changed sits in the bottom bar, and **ⓘ Run Details** (top right) shows the settings used (including where water leaves the map and the feature-tracking settings, with when the feature was first affected), run time and memory.
 
 ### Tracking a Feature of Interest
 
@@ -56,9 +57,10 @@ Each run writes to `simulation_<N>/` inside the chosen output folder (`resources
 *   `mask.tif`, `drainage_network.tif`, `soil_thickness.tif` — for use in GIS software
 *   `view_3d_comparison.html`, `terrain_timeline.html`, `sediment_timeline.html` — interactive views
 *   `dem_snapshots/`, `difference_snapshots/` — the timeline frames as individual PNGs
-*   Analysis plots (`mask.png`, `change_events.png`, `soil_thickness.png`, `flux.png`, `drainage_network.png`)
+*   Analysis plots (`mask.png`, `erosion_deposition_separate.png`, `flux.png`, `change_events.png`, `profiles.png`, `drainage_network.png`, `soil_thickness.png`)
+*   `input_reprojected.tif` — only if the input DEM was in degrees: the UTM grid the run actually used
 *   `feature_tracking.csv`/`.png` — only if a feature was tracked
-*   `simulation_details.txt` — parameters, processes, and diagnostics for the run
+*   `simulation_details.txt` — the same settings as Run Details (parameters, boundary mode, feature tracking, processes), plus diagnostics, run time/memory and the run log
 
 ## 📦 Packaging
 
@@ -81,7 +83,7 @@ A layered architecture: `app/ui` (PyQt6 views) → `app/controllers` (thin UI-to
 
 ## 🧩 Key Modules
 
-*   **UI** (`app/ui`) — `HomeWindow` (landing screen), `SimulationWindow` (setup screen), `SimulationResultsWindow` (tabbed results — 2D, 3D, Terrain Evolution, Erosion Timeline, Feature Tracking, Analysis; see [Visualizations & Plots](#-visualizations--plots)), `SimulationWorker` (background thread).
+*   **UI** (`app/ui`) — `HomeWindow` (landing screen), `SimulationWindow` (setup screen), `SimulationResultsWindow` (tabbed results — 2D, 3D, Terrain Evolution, Erosion Timeline, Feature Tracking, Analysis Plots; see [Visualizations & Plots](#-visualizations--plots)), `SimulationWorker` (background simulation thread) and `TaskWorker` (background thread for building the 3D view).
 *   **Controllers** (`app/controllers`) — thin handlers between views and services. `ComponentController` resolves each process's plain-language display name and "Required" badge from the database (see Data Layer).
 *   **Services** (`app/services`) — `SimulationService`, `ComponentService`, `ShapefileService`, `LithologyService`, `VegetationService`: business logic bridging the UI to data and the engine.
 *   **Engine** (`app/engine`) — the scientific core. `SimulationRunner` drives the timestep loop; `RasterModel` loads a DEM into a Landlab grid. Each process in `components.py` wraps a Landlab class or (for precipitation, vegetation, and tectonic uplift, which Landlab has no equivalent for) custom logic. They communicate only through shared grid fields, in a fixed order each step:
@@ -97,17 +99,19 @@ A layered architecture: `app/ui` (PyQt6 views) → `app/controllers` (thin UI-to
 
 Spatial plots share a common treatment: drawn over a shaded-relief hillshade for topographic context, with change maps on a symmetric red/blue scale (0 = white) so unchanged ground is never miscoloured. On **Tectonics** runs, a "Remove tectonic uplift" toggle (on by default) switches change maps and the Erosion/Deposition mask to the geomorphic signal instead of the uplift-swamped total.
 
-*   **2D Visualization** — Initial/Final elevation and the Difference map, zoomable/pannable.
-*   **3D Map** — interactive Plotly surface, Input/Output/Difference modes.
+*   **2D Visualization** — Initial/Final elevation and the Difference map. Zoom with the + / − / fit icons or Ctrl + scroll; drag to pan.
+*   **3D Visualization** — interactive Plotly surface, Input/Output/Difference modes. Built in the background after the run, so the window stays responsive.
 *   **Terrain Evolution** / **Erosion Timeline** — scrubbable animations of the surface, or cumulative change, over time (one frame per timestep, capped at 300 for long runs).
 *   **Feature Tracking Map** — the Erosion Timeline animation cropped to the tracked polygon, with first-change and biggest-change marked.
-*   **Analysis** — erosion/deposition mask, onset & peak of change, soil thickness, sediment budget over time, and a cleaned-up drainage network (channel cells only, by drainage area).
+*   **Analysis Plots** — a list of plots with a viewer, most important first: the erosion/deposition map; separate erosion and deposition maps, each on its own scale (so small deposits such as a lake filling in aren't hidden by larger erosion); the sediment budget over time, including how much was washed out of the area; onset & peak of change; profiles along the main flow path and across the biggest change; the drainage network (channel cells only, darker and thicker for bigger streams); and soil thickness.
 
 ## ⚠️ Input DEM Requirements
 
 Violating these produces physically meaningless output (typically a runaway "deposition" spike):
 
-*   **One DEM = one catchment.** The tile must contain a single watershed draining to one outlet, with NoData properly set outside it — a multi-basin tile or missing NoData routes flow into the void. If several edge cells tie for lowest elevation, the engine falls back to the pour point (largest drainage area) rather than failing.
+*   **Match the DEM to the *Water Leaves Through* setting.**
+    *   *One outlet*: the tile must contain a single watershed draining to one outlet, with NoData set outside it. A multi-basin tile or missing NoData routes flow into the void. If several edge cells tie for lowest elevation, the engine falls back to the pour point (largest drainage area) rather than failing.
+    *   *Every edge*: water and sediment leave through every edge of the map and every cell next to NoData. Use it for a whole mountain or any area with no single outlet.
 *   **You don't need to pre-fill pits.** Internal depressions are rerouted automatically each step (adds real per-step cost on large grids).
 *   **Runs at full native resolution** — only the 3D viewer downsamples, for rendering only. Clip/coarsen a very large tile if a run is too heavy.
 *   **Works in metres, at the origin.** A geographic (degrees) DEM is auto-reprojected to UTM; the compute grid sits at `(0, 0)` regardless of the DEM's real-world location (avoids floating-point precision loss in flow routing), but output GeoTIFFs keep correct real-world georeferencing. Non-square pixels are handled correctly.
@@ -115,7 +119,7 @@ Violating these produces physically meaningless output (typically a runaway "dep
 
 ## 🛡️ Reliability
 
-*   Crashes and hangs are dumped to `logs/crash.log` (via `faulthandler`), since a native crash otherwise leaves no traceback.
+*   Crashes and hangs are dumped to `logs/crash.log` (via `faulthandler`), since a native crash otherwise leaves no traceback. The previous session's log is kept as `logs/crash.previous.log`, so the evidence survives reopening the app.
 *   The simulation thread is given a larger stack size to safely absorb deep recursion in Landlab's depression-filling on large grids.
 
 ## 📄 License

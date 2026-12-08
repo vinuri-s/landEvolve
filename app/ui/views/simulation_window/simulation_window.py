@@ -1,7 +1,7 @@
 from PyQt6.QtCore import Qt
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
-    QCheckBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
+    QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget,
     QVBoxLayout, QWidget,
 )
@@ -11,6 +11,7 @@ from app.ui.views.dialogs.add_component import AddComponentDlg
 from app.ui.views.dialogs.component_picker import ComponentTypePickerDialog
 from app.ui.views.simulation_results import SimulationResultsWindow
 from app.core.logging import log_action
+from app.core.logging.manager import LogManager
 from app.ui.views.simulation_window.map_view import MapViewWidget
 from app.ui.themes import mark_secondary_text, primary_button_style
 from app.ui.widgets.component_table import ComponentTableManager
@@ -18,8 +19,12 @@ from app.ui.widgets.file_browse_field import FileBrowseField
 from app.ui.widgets.info_icon import make_info_icon, make_label_with_info
 from app.ui.window_manager import WindowManager
 from app.ui.validators.simulation_validator import SimulationValidator
-from app.core.constants import SimulationDefaults, ComponentDataKeys
+from app.core.constants import (
+    ComponentDataKeys, SimulationDefaults, SimulationValidatorConsts, SimulationWindowConsts,
+)
 from app.core.config import Config
+
+logger = LogManager.get_logger("ui")
 
 
 def _new_form_layout(parent):
@@ -137,6 +142,27 @@ class SimulationWindow(QMainWindow):
             self.time_step_edit,
         )
 
+        # Boundary mode: a catchment drains through one outlet; a whole
+        # mountain or volcano drains off every side, so needs open edges.
+        self.drainage_combo = QComboBox()
+        self.drainage_combo.addItem(SimulationWindowConsts.DRAINAGE_ONE_OUTLET, False)
+        self.drainage_combo.addItem(SimulationWindowConsts.DRAINAGE_EVERY_EDGE, True)
+        self.input_form.addRow(
+            make_label_with_info(
+                "Water Leaves Through:",
+                "Where can water and sediment flow out of your area?\n\n"
+                "One outlet: pick this when your DEM is a valley, basin or "
+                "catchment. Everything drains to a single exit point, the lowest "
+                "spot on the edge, like a river leaving its valley.\n\n"
+                "Every edge: pick this when your DEM shows a whole mountain or "
+                "volcano. Water runs off all sides, so it can leave anywhere "
+                "around the edge of the map.\n\n"
+                "Tip: with 'Every edge', the map edges don't erode, so leave some "
+                "lower ground around the mountain."
+            ),
+            self.drainage_combo,
+        )
+
         # The checkbox gets its own full-width row, followed by an info icon.
         self.track_feature_checkbox = QCheckBox("Track Interested Landscape Feature")
         track_row = QWidget()
@@ -158,8 +184,8 @@ class SimulationWindow(QMainWindow):
 
         # Change (in metres) at which the tracked feature counts as "first affected".
         self.first_effect_threshold_edit = QLineEdit()
-        self.first_effect_threshold_edit.setText("0.01")
-        self.first_effect_threshold_edit.setPlaceholderText("e.g. 0.01")
+        self.first_effect_threshold_edit.setText(f"{SimulationDefaults.FIRST_EFFECT_THRESHOLD:g}")
+        self.first_effect_threshold_edit.setPlaceholderText(SimulationWindowConsts.FIRST_EFFECT_PLACEHOLDER)
         self.first_effect_threshold_edit.setToolTip(
             "Change (in metres) the tracked feature must reach for the app to report\n"
             "its 'first effect' time. Tectonic uplift is excluded from this measure."
@@ -294,7 +320,13 @@ class SimulationWindow(QMainWindow):
         self.show_simulation_results(sim_params)
         
     def show_simulation_results(self, sim_params):
+        # Keep every results window whose run is still going (or that is still
+        # open): dropping the last reference would destroy its QThread while
+        # the simulation runs, which crashes the app.
+        self._results_windows = [w for w in getattr(self, "_results_windows", [])
+                                 if w.isVisible() or w.is_running()]
         self.results_window = SimulationResultsWindow(sim_params, self.controller)
+        self._results_windows.append(self.results_window)
         self.results_window.show()
         self.showMinimized()
         
@@ -311,8 +343,9 @@ class SimulationWindow(QMainWindow):
                     if results and len(results) > 0:
                         _, geojson_str = results[0]
                         self.map_widget.set_overlay('feature-tracker', geojson_str, line_color='white', fill_opacity=0.2)
-                except Exception:
-                    pass
+                except Exception as e:
+                    # Already reported to the user when the shapefile was picked.
+                    logger.warning(f"Couldn't redraw the feature overlay: {e}")
 
     def load_initial_data(self):
         self.period_edit.setText(str(SimulationDefaults.PERIOD))
@@ -387,8 +420,8 @@ class SimulationWindow(QMainWindow):
 
     def _on_browse_input_dem(self):
         """Lets the user pick a GeoTIFF DEM from their own filesystem, then
-        previews it: centres the map on the DEM, reads its resolution (metres)
-        into the details, and draws its boundary."""
+        previews it: centres the map on the DEM, reads its size, resolution
+        and CRS into the details, and draws its boundary."""
         from PyQt6.QtWidgets import QFileDialog
         file_path, _ = QFileDialog.getOpenFileName(
             self,
@@ -431,12 +464,19 @@ class SimulationWindow(QMainWindow):
         # in _on_map_load_finished once the fresh map HTML has initialised.
         try:
             bounds = self.controller.get_geotiff_bounds(self.input_tiff_path)
+            if bounds is None:
+                # No usable CRS: don't pretend the DEM is somewhere; say so.
+                self.map_widget.show_placeholder(
+                    SimulationWindowConsts.PLACEHOLDER_LOCATION_UNKNOWN,
+                    SimulationWindowConsts.PLACEHOLDER_LOCATION_UNKNOWN_SUB,
+                )
+                self._append_dem_note(SimulationWindowConsts.DEM_LOCATION_UNKNOWN)
+                return
             center_lat = (bounds["south"] + bounds["north"]) / 2
             center_lon = (bounds["west"] + bounds["east"]) / 2
             self.map_widget.load_map(center_lat, center_lon)
         except Exception as e:
-            from app.core.logging.manager import LogManager
-            LogManager.get_logger("ui").error(f"Failed to preview input DEM: {e}")
+            logger.error(f"Failed to preview input DEM: {e}")
             self.map_widget.show_placeholder(
                 "Couldn't preview this DEM",
                 "Make sure the file is a valid GeoTIFF, then try selecting it again.",
@@ -456,41 +496,52 @@ class SimulationWindow(QMainWindow):
             if geojson_str:
                 self.map_widget.set_overlay('dem-boundary', geojson_str, line_color='yellow', fill_opacity=0.0, fit_bounds=True)
         except Exception as e:
-            from app.core.logging.manager import LogManager
-            LogManager.get_logger("ui").error(f"Failed to generate DEM boundary: {e}")
+            logger.error(f"Failed to generate DEM boundary: {e}")
 
     def _show_dem_info(self, tiff_path):
         """Populates the DEM info label with size, resolution, CRS and elevation
         range so the user can sanity-check the input before running."""
         info = self.controller.get_geotiff_info(tiff_path)
         if not info:
+            self.dem_info_label.clear()
             self.dem_info_label.hide()
             return
 
-        elev = "n/a"
+        elev = SimulationWindowConsts.VALUE_NA
         if info.get("min_elev") is not None:
             elev = f"{info['min_elev']}–{info['max_elev']} m"
 
         # Pixels aren't guaranteed square -- show both dimensions when they
         # differ instead of silently reporting only the X resolution (the
-        # simulation itself uses both, so the preview should match).
+        # simulation itself uses both, so the preview should match). The
+        # unit is the CRS's own (m, ft, degrees), not assumed to be metres.
         res_x, res_y = info["resolution"], info.get("resolution_y", info["resolution"])
-        resolution = f"{res_x} m" if res_x == res_y else f"{res_x}×{res_y} m"
+        unit = info.get("resolution_unit", "")
+        sep = "" if unit in ("", "°") else " "
+        resolution = f"{res_x}{sep}{unit}" if res_x == res_y else f"{res_x}×{res_y}{sep}{unit}"
 
         # Compact single line, but each value is labelled so the user knows what
         # it is (e.g. "Resolution: 1.0 m" rather than a bare "1.0 m").
-        self.dem_info_label.setText(
-            f"Size: {info['width']}×{info['height']} px "
-            f"&nbsp;·&nbsp; Resolution: {resolution} "
-            f"&nbsp;·&nbsp; CRS: {info['crs']} "
-            f"&nbsp;·&nbsp; Elevation: {elev}"
-        )
-        self.dem_info_label.setToolTip(
-            f"Size: {info['width']} × {info['height']} px\n"
-            f"Resolution: {resolution} (CRS units)\n"
-            f"CRS: {info['crs']}\n"
-            f"Elevation: {elev} (mean {info.get('mean_elev')} m)"
-        )
+        area_km2 = info.get("area_km2")
+        if area_km2 is None:
+            area = SimulationWindowConsts.VALUE_NA
+        elif area_km2 >= 10:
+            area = f"{area_km2:,.0f} km²"
+        elif area_km2 >= 1:
+            area = f"{area_km2:.1f} km²"
+        else:
+            area = f"{area_km2:.2f} km²"
+
+        values = dict(width=info["width"], height=info["height"], area=area, resolution=resolution,
+                      crs=info["crs"], elev=elev, mean=info.get("mean_elev"))
+        self.dem_info_label.setText(SimulationWindowConsts.DEM_INFO_LINE.format(**values))
+        self.dem_info_label.setToolTip(SimulationWindowConsts.DEM_INFO_TOOLTIP.format(**values))
+        self.dem_info_label.show()
+
+    def _append_dem_note(self, note):
+        """Adds a short note on its own line under the DEM details."""
+        text = self.dem_info_label.text()
+        self.dem_info_label.setText(f"{text}<br>{note}" if text else note)
         self.dem_info_label.show()
             
     def _toggle_feature_tracking(self, checked):
@@ -520,9 +571,7 @@ class SimulationWindow(QMainWindow):
                     # Zoom to the feature so the user sees exactly where it sits.
                     self.map_widget.set_overlay('feature-tracker', geojson_str, line_color='white', fill_opacity=0.2, fit_bounds=True)
             except Exception as e:
-                from app.core.logging.manager import LogManager
-                from PyQt6.QtWidgets import QMessageBox
-                LogManager.get_logger("ui").error(f"Failed to generate feature tracking overlay: {e}")
+                logger.error(f"Failed to generate feature tracking overlay: {e}")
                 # Surface an actionable message: the most common cause is a
                 # cloud-storage (OneDrive/iCloud/Dropbox) file that is still a
                 # placeholder, or a shapefile missing its sidecar files.
@@ -544,7 +593,7 @@ class SimulationWindow(QMainWindow):
     def collect_simulation_params(self):
         """Builds the final payload dictionary to pass to the Simulation Engine."""
         output_dir = self.output_folder_field.path()
-        return SimulationValidator.validate_and_collect(
+        sim_params = SimulationValidator.validate_and_collect(
             parent_window=self,
             input_tiff_path=self.input_tiff_path,
             output_dir=output_dir,
@@ -553,6 +602,18 @@ class SimulationWindow(QMainWindow):
             simulation_number=self.controller.get_next_simulation_number(output_dir),
             components_list=self.table_manager.get_components(),
             track_feature=self.track_feature_checkbox.isChecked(),
+            open_edges=bool(self.drainage_combo.currentData()),
             feature_shapefile=self.feature_shapefile_field.path(),
             first_effect_threshold_text=self.first_effect_threshold_edit.text()
         )
+        if not sim_params:
+            return None
+
+        # Inputs are valid; now make sure the output folder exists.
+        try:
+            self.controller.prepare_output_folder(output_dir)
+        except OSError as e:
+            QMessageBox.warning(self, SimulationValidatorConsts.TITLE_INVALID_OUTPUT,
+                                SimulationValidatorConsts.MSG_OUTPUT_UNUSABLE.format(e))
+            return None
+        return sim_params

@@ -18,6 +18,8 @@ from app.engine.io import (
     plot_topography,
     plot_difference,
     plot_erosion_deposition_mask,
+    plot_erosion_and_deposition_separately,
+    symmetric_limit,
     DIFF_SUBTITLE,
     DIFF_SUBTITLE_WITH_UPLIFT,
     GEOMORPHIC_SUBTITLE,
@@ -37,7 +39,36 @@ from app.engine.science_plots import (
     plot_change_profiles,
 )
 from app.core.config import Config
+from app.core.constants import BoundaryModes, SimulationDefaults, SimulationParamKeys
 from app.core.logging.manager import LogManager
+
+
+def set_open_boundaries(grid, nodata_mask):
+    """Open-edges mode: every cell on the outer edge of the area -- the grid
+    perimeter and any valid cell bordering NoData -- is a fixed-height drain
+    that water and sediment can leave through; NoData cells are closed.
+
+    Use for areas that drain in several directions (a whole volcano or
+    mountain, a coastal strip). Edge cells keep their starting height, so
+    change right at the border is artificial; include a margin of lower
+    ground around the feature of interest."""
+    shape = grid.shape
+    nd = np.asarray(nodata_mask, dtype=bool).reshape(shape)
+    edge = np.zeros(shape, dtype=bool)
+    edge[0, :] = edge[-1, :] = edge[:, 0] = edge[:, -1] = True
+    # Valid cells with a NoData neighbour (8-connected) form the edge of an
+    # irregular (clipped) area.
+    pad = np.pad(nd, 1, constant_values=False)
+    touches = np.zeros(shape, dtype=bool)
+    for dr in (-1, 0, 1):
+        for dc in (-1, 0, 1):
+            if dr or dc:
+                touches |= pad[1 + dr:1 + dr + shape[0], 1 + dc:1 + dc + shape[1]]
+    edge |= touches
+    status = np.full(shape, grid.BC_NODE_IS_CORE, dtype=np.uint8)
+    status[edge] = grid.BC_NODE_IS_FIXED_VALUE
+    status[nd] = grid.BC_NODE_IS_CLOSED
+    grid.status_at_node[:] = status.ravel()
 
 
 def _select_pour_point(grid, z, nodata_value=-9999.0):
@@ -118,8 +149,8 @@ class SimulationRunner:
         self._logger = LogManager.get_logger("engine")
 
     def log(self, p, msg):
+        # The engine logger writes to the console as well as engine.log.
         line = f"[sim {self.sim_id}] [{p}%] {msg}"
-        print(line)
         self._logger.info(line)
         if self.progress_callback:
             self.progress_callback(p, msg)
@@ -150,6 +181,33 @@ class SimulationRunner:
             "stable_threshold_m": float(class_info.get("stable", 0.0)) if class_info else 0.0,
             "uplift_removed": bool(uplift_removed),
         }
+
+    def _set_catchment_boundary(self, grid, z):
+        """Catchment mode: close every edge except the single outlet (the
+        lowest edge cell, or the pour point when several tie)."""
+        try:
+            grid.set_watershed_boundary_condition(
+                z,
+                nodata_value=-9999.0,
+                return_outlet_id=True,
+                remove_disconnected=True,  # drop catchment cells isolated by clipping
+            )
+        except ValueError as exc:
+            # Landlab refuses to choose when several edge cells tie for the lowest
+            # elevation (a wide/flat outlet, or a tile that isn't cleanly one
+            # single-outlet catchment). Best practice is to fix the input DEM, but
+            # so a run never just crashes we fall back to the physically correct
+            # outlet — the pour point (edge cell with the largest drainage area).
+            if "outlet" not in str(exc).lower():
+                raise
+            self.log(8, "Multiple edge cells tie for the lowest elevation; "
+                        "selecting the pour point (largest drainage area) as the outlet.")
+            outlet_id = _select_pour_point(grid, z, nodata_value=-9999.0)
+            grid.set_watershed_boundary_condition_outlet_id(
+                outlet_id, z, nodata_value=-9999.0,
+            )
+            self.log(10, f"Outlet set to node {outlet_id} (pour point). "
+                        "For best accuracy, clip the DEM to a single-outlet catchment.")
 
     def _name(self, comp):
         return getattr(comp, "name", None) or getattr(comp, "__name__", None)
@@ -183,17 +241,22 @@ class SimulationRunner:
         tif = self.params["input_tiff_path"]
         total_time = self.params["simulation_period"]
         dt = self.params["time_step"]
-
-        geology = None
-        for c in self.params["selected_components"]:
-            if c.get("params", {}).get("geology_file"):
-                geology = c["params"]["geology_file"]
+        first_effect_threshold = float(self.params.get(
+            SimulationParamKeys.FIRST_EFFECT_THRESHOLD, SimulationDefaults.FIRST_EFFECT_THRESHOLD))
 
         self.log(5, "Loading DEM...")
-        rm = RasterModel(geo_tiff_file=tif, geology_file=geology)
+        rm = RasterModel(geo_tiff_file=tif)
         grid = rm.grid
         self.log(6, f"Grid size: {grid.shape[0]} rows x {grid.shape[1]} cols "
                     f"({grid.number_of_nodes:,} cells)")
+
+        # A DEM in degrees is warped to UTM, so its grid no longer matches the
+        # source file's shape or transform. Every output GeoTIFF and the
+        # feature mask are then georeferenced from a copy of the warped grid.
+        ref_tif = tif
+        if rm.was_reprojected:
+            ref_tif = rm.write_grid_reference(str(self.output_dir / "input_reprojected.tif"))
+            self.log(6, "DEM was in degrees; reprojected to UTM metres for the run.")
 
         # NoData cells (loaded as NaN by RasterModel) are the void surrounding an
         # irregular catchment — often the majority of a clipped LiDAR tile. They
@@ -206,36 +269,21 @@ class SimulationRunner:
         # Replace NaN with a finite sentinel so it never enters the solvers; the
         # mask is re-applied to NaN for plotting after the run.
         z[self._nodata_mask] = -9999.0
-        try:
-            grid.set_watershed_boundary_condition(
-                z,
-                nodata_value=-9999.0,
-                return_outlet_id=True,
-                remove_disconnected=True,  # drop catchment cells isolated by clipping
-            )
-        except ValueError as exc:
-            # Landlab refuses to choose when several edge cells tie for the lowest
-            # elevation (a wide/flat outlet, or a tile that isn't cleanly one
-            # single-outlet catchment). Best practice is to fix the input DEM, but
-            # so a run never just crashes we fall back to the physically correct
-            # outlet — the pour point (edge cell with the largest drainage area).
-            if "outlet" not in str(exc).lower():
-                raise
-            self.log(8, "Multiple edge cells tie for the lowest elevation; "
-                        "selecting the pour point (largest drainage area) as the outlet.")
-            outlet_id = _select_pour_point(grid, z, nodata_value=-9999.0)
-            grid.set_watershed_boundary_condition_outlet_id(
-                outlet_id, z, nodata_value=-9999.0,
-            )
-            self.log(10, f"Outlet set to node {outlet_id} (pour point). "
-                        "For best accuracy, clip the DEM to a single-outlet catchment.")
+        if self.params.get(SimulationParamKeys.BOUNDARY_MODE) == BoundaryModes.OPEN:
+            # Whole mountains, volcanoes and other areas that drain in several
+            # directions have no single outlet; forcing one would pond water
+            # against closed edges. Here every edge lets water and sediment out.
+            set_open_boundaries(grid, self._nodata_mask)
+            self.log(8, "Water and sediment can leave through every edge of the map (whole mountain mode).")
+        else:
+            self._set_catchment_boundary(grid, z)
 
         initial = grid.at_node["topographic__elevation"].copy()
         initial[self._nodata_mask] = np.nan  # keep the void masked in plots
 
         self.log(15, "Building components...")
 
-        precip_conf, veg_conf, flow_conf, hill_conf, ero_conf, lith_conf, tect_conf, other_conf = [], [], [], [], [], [], [], []
+        precip_conf, veg_conf, flow_conf, hill_conf, ero_conf, lith_conf, tect_conf = [], [], [], [], [], [], []
 
         for c in self.params["selected_components"]:
             name = self._name(c["component"])
@@ -254,7 +302,7 @@ class SimulationRunner:
             elif name == "LithoLayersComponent":
                 lith_conf.append(c)
             else:
-                other_conf.append(c)
+                self._logger.warning(f"[sim {self.sim_id}] Unknown component '{name}' ignored.")
 
         # When Precipitation or Vegetation drives/modulates runoff, FlowAccumulator
         # must not overwrite `water__unit_flux_in` with its own scalar runoff_rate.
@@ -269,24 +317,35 @@ class SimulationRunner:
         # would trigger that replacement -- dropping runoff_rate here makes
         # FlowAccumulator just read the field Precipitation/Vegetation manage
         # instead.
+        # With Vegetation but no Precipitation, nothing else sets the runoff
+        # base, so seed the field with FlowAccumulator's runoff_rate first;
+        # Vegetation then captures it as its base instead of a default of 1.
+        if veg_conf and not precip_conf:
+            runoff = next((c.get("params", {}).get("runoff_rate") for c in flow_conf
+                           if c.get("params", {}).get("runoff_rate") is not None), None)
+            if runoff is not None and "water__unit_flux_in" not in grid.at_node:
+                grid.add_field("water__unit_flux_in",
+                               np.full(grid.number_of_nodes, float(runoff)), at="node")
         if precip_conf or veg_conf:
             for c in flow_conf:
                 c.get("params", {}).pop("runoff_rate", None)
 
         # Build order: Precipitation before Vegetation so the runoff base exists
         # when Vegetation captures it; Litho before Space so K_sp exists at init.
-        build_confs = precip_conf + veg_conf + flow_conf + lith_conf + hill_conf + ero_conf + tect_conf + other_conf
+        build_confs = precip_conf + veg_conf + flow_conf + lith_conf + hill_conf + ero_conf + tect_conf
 
         built = {}
         for c in build_confs:
             name = self._name(c["component"])
             p = c.get("params", {}).copy()
 
-            if "erodibility_map" in self.params and name in ("SpaceComponent", "SpaceLargeScaleEroderComponent"):
-                p["erodibility_map"] = self.params["erodibility_map"]
-
             if name == "PrecipitationComponent":
                 p["total_time"] = total_time  # needed for the Trend mode ramp
+            if name in ("PrecipitationComponent", "TectonicsComponent"):
+                # The grid's georeference, so Spatial-mode rasters are warped
+                # into place instead of stretched to the grid's shape.
+                p["grid_transform"] = rm.transform
+                p["grid_crs"] = rm.crs
 
             inst = self._build(name, grid, p)
             if inst is not None:
@@ -303,12 +362,16 @@ class SimulationRunner:
         components = []
         for name in run_order:
             components.extend(built.get(name, []))
-        # append anything else that doesn't fit a named category
-        for name, insts in built.items():
-            if name not in run_order:
-                components.extend(insts)
 
-        steps = int(total_time / dt)
+        # Whole time steps, plus one shorter final step for any remainder, so
+        # the run covers exactly the period the user entered (100 yr with a
+        # 30 yr step runs 30+30+30+10, not 90 yr labelled as 100).
+        n_full = int(total_time // dt)
+        step_dts = [dt] * n_full
+        remainder = total_time - n_full * dt
+        if remainder > 1e-9 * total_time:
+            step_dts.append(remainder)
+        steps = len(step_dts)
         t = 0.0
         
         # Setup Feature Tracker
@@ -321,7 +384,8 @@ class SimulationRunner:
         tracker = None
         if track_feature and feature_shp and os.path.exists(feature_shp):
             self.log(18, "Initializing Feature Tracker...")
-            tracker = FeatureTracker(feature_shp, tif)
+            tracker = FeatureTracker(feature_shp, ref_tif)
+            tracker.exclude_cells(self._nodata_mask)
             if tracker.mask is not None:
                 tracker.record_step(0.0, grid.at_node["topographic__elevation"])
             else:
@@ -344,12 +408,13 @@ class SimulationRunner:
         timeline_times = [0.0]
         snapshot_every = max(1, -(-steps // MAX_TIMELINE_FRAMES))
 
-        for i in range(steps):
+        for i, step_dt in enumerate(step_dts):
 
-            t += dt
+            # Land exactly on total_time at the end (no float drift).
+            t = float(total_time) if i == steps - 1 else t + step_dt
 
             for comp in components:
-                comp.run(dt)
+                comp.run(step_dt)
 
             if tracker:
                 tracker.record_step(
@@ -392,7 +457,7 @@ class SimulationRunner:
         plot_topography(initial, grid.shape, "Starting Terrain (year 0)",
                         str(self.output_dir / "init.png"), cell_size=cell_size)
         self.log(85, "Writing init.tif...")
-        save_geotiff(str(self.output_dir / "init.tif"), initial, tif)
+        save_geotiff(str(self.output_dir / "init.tif"), initial, ref_tif)
         self.log(86, "Plotting final terrain...")
         plot_topography(final, grid.shape, f"Terrain After {total_time:g} Years",
                         str(self.output_dir / "final.png"), cell_size=cell_size)
@@ -409,14 +474,19 @@ class SimulationRunner:
         _, class_info = plot_erosion_deposition_mask(
             signal_diff, grid.shape, mask_png,
             uplift_removed=cumulative_uplift is not None,
-            hillshade_elev=final, reference_tif=tif, cell_size=cell_size)
+            hillshade_elev=final, reference_tif=ref_tif, cell_size=cell_size)
         summary = self._headline_summary(signal_diff, class_info, grid, total_time,
                                          uplift_removed=cumulative_uplift is not None)
+        self.log(88, "Plotting erosion and deposition side by side...")
+        separate_change_plot = plot_erosion_and_deposition_separately(
+            signal_diff, grid.shape, str(self.output_dir / "erosion_deposition_separate.png"),
+            hillshade_elev=final, cell_size=cell_size,
+            uplift_removed=cumulative_uplift is not None)
 
         self.log(89, "Writing final.tif...")
-        save_geotiff(str(self.output_dir / "final.tif"), final, tif)
+        save_geotiff(str(self.output_dir / "final.tif"), final, ref_tif)
         self.log(89, "Writing diff.tif...")
-        save_geotiff(str(self.output_dir / "diff.tif"), diff, tif)
+        save_geotiff(str(self.output_dir / "diff.tif"), diff, ref_tif)
 
         # Uplift-removed difference map + rasters (only when tectonics ran).
         geomorphic_diff_png = None
@@ -427,9 +497,9 @@ class SimulationRunner:
                             geomorphic_diff_png, hillshade_elev=final,
                             subtitle=GEOMORPHIC_SUBTITLE, cell_size=cell_size)
             self.log(89, "Writing diff_geomorphic.tif and uplift.tif...")
-            save_geotiff(str(self.output_dir / "diff_geomorphic.tif"), geomorphic_diff, tif)
+            save_geotiff(str(self.output_dir / "diff_geomorphic.tif"), geomorphic_diff, ref_tif)
             # Cumulative uplift raster, so the 3D view can subtract it on demand.
-            save_geotiff(str(self.output_dir / "uplift.tif"), cumulative_uplift, tif)
+            save_geotiff(str(self.output_dir / "uplift.tif"), cumulative_uplift, ref_tif)
 
         # Sediment timeline and budget are about erosion/deposition, so strip the
         # tectonic uplift from each snapshot when tectonics ran.
@@ -512,9 +582,7 @@ class SimulationRunner:
 
         diff_sample = (np.concatenate([_sample_finite(s) for s in sediment_snapshots])
                        if sediment_snapshots else np.array([]))
-        diff_scale = float(np.nanpercentile(np.abs(diff_sample), 99)) if diff_sample.size else 1.0
-        if not np.isfinite(diff_scale) or diff_scale == 0:
-            diff_scale = 1.0
+        diff_scale = symmetric_limit(diff_sample)
 
         n_pad = len(str(max(len(timeline_times) - 1, 0)))
         for i, t in enumerate(timeline_times):
@@ -555,16 +623,16 @@ class SimulationRunner:
             uplift_removed=cumulative_uplift is not None)
         self.log(96, "Plotting drainage network...")
         drainage_network_plot = plot_drainage_network(
-            grid, str(self.output_dir / "drainage_network.png"), reference_tif=tif)
+            grid, str(self.output_dir / "drainage_network.png"), reference_tif=ref_tif)
         self.log(97, "Plotting soil thickness...")
         soil_thickness_plot = plot_soil_thickness(
-            grid, str(self.output_dir / "soil_thickness.png"), reference_tif=tif)
+            grid, str(self.output_dir / "soil_thickness.png"), reference_tif=ref_tif)
         self.log(98, "Plotting change-events map...")
         change_events_plot = plot_change_events_map(
             sediment_snapshots, timeline_times, grid.shape,
             str(self.output_dir / "change_events.png"),
-            input_tiff=tif,
-            change_threshold=float(self.params.get("first_effect_threshold", 0.01)),
+            input_tiff=ref_tif,
+            change_threshold=first_effect_threshold,
             uplift_removed=cumulative_uplift is not None,
             elevation=final, cell_size=cell_size)
         self.log(98, "Plotting change profiles...")
@@ -592,9 +660,8 @@ class SimulationRunner:
         tracker_timeline_html = None
         if tracker:
             self.log(99, "Exporting feature tracking data...")
-            threshold = float(self.params.get("first_effect_threshold", 0.01))
             tracker_csv, tracker_plot, tracker_first_effect = tracker.export(
-                str(self.output_dir), first_effect_threshold=threshold,
+                str(self.output_dir), first_effect_threshold=first_effect_threshold,
                 cell_area=float(grid.dx) * float(grid.dy),
             )
             if tracker_first_effect and tracker_first_effect.get("detected"):
@@ -623,6 +690,7 @@ class SimulationRunner:
             "change_plot": str(self.output_dir / "diff.png"),
             "geomorphic_change_plot": geomorphic_diff_png,
             "mask_plot": mask_png,
+            "separate_change_plot": separate_change_plot,
             "timeline_html": timeline_html,
             "terrain_timeline_html": terrain_timeline_html,
             "dem_snapshots_dir": str(dem_snapshots_dir),

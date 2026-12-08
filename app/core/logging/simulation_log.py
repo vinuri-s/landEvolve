@@ -1,7 +1,13 @@
 import os
 import datetime
-from app.core.constants import SimulationParamKeys, SimulationResultKeys, SimulationStatsKeys
+from app.core.constants import (
+    BoundaryModes, SimulationDefaults, SimulationDetailsConsts, SimulationParamKeys,
+    SimulationResultKeys, SimulationStatsKeys,
+)
+from app.core.logging.manager import LogManager
 from app.core.text_utils import humanize_pascal_case
+
+logger = LogManager.get_logger("backend")
 
 class SimulationLogger:
     """
@@ -23,6 +29,11 @@ class SimulationLogger:
         details.append(f"Duration: {sim_params.get(SimulationParamKeys.SIMULATION_PERIOD)} years")
         details.append(f"Time Step: {sim_params.get(SimulationParamKeys.TIME_STEP)} years")
         details.append(f"Simulation ID: {sim_params.get(SimulationParamKeys.SIMULATION_NUMBER)}")
+        boundary = sim_params.get(SimulationParamKeys.BOUNDARY_MODE, BoundaryModes.CATCHMENT)
+        details.append(SimulationDetailsConsts.LBL_BOUNDARY.format(
+            BoundaryModes.LABELS.get(boundary, boundary)))
+
+        details.extend(SimulationLogger._feature_tracking_lines(sim_params, output_data))
 
         details.append("\n=== Processes Used ===")
         components = sim_params.get(SimulationParamKeys.SELECTED_COMPONENTS, [])
@@ -43,8 +54,6 @@ class SimulationLogger:
                 params = comp.get('params', {})
                 if params:
                     for k, v in params.items():
-                        if k == 'erodibility_map':
-                            continue
                         details.append(f"   - {k}: {v}")
 
         # Space regime diagnostics
@@ -69,6 +78,32 @@ class SimulationLogger:
             details.append("--------------------------------")
 
         return "\n".join(details)
+
+    @staticmethod
+    def _feature_tracking_lines(sim_params: dict, output_data: dict) -> list:
+        """The "Feature Tracking" section: off, or the shapefile, the
+        first-effect threshold and (once the run has finished) when the
+        feature was first affected."""
+        c = SimulationDetailsConsts
+        lines = [c.HEADER_FEATURE_TRACKING]
+        if not sim_params.get(SimulationParamKeys.TRACK_FEATURE):
+            lines.append(c.VALUE_OFF)
+            return lines
+
+        shapefile = sim_params.get(SimulationParamKeys.FEATURE_SHAPEFILE)
+        lines.append(c.LBL_FEATURE_SHAPEFILE.format(
+            os.path.basename(shapefile) if isinstance(shapefile, str) and shapefile else "Unknown"))
+        threshold = sim_params.get(SimulationParamKeys.FIRST_EFFECT_THRESHOLD,
+                                   SimulationDefaults.FIRST_EFFECT_THRESHOLD)
+        lines.append(c.LBL_FIRST_EFFECT_THRESHOLD.format(float(threshold)))
+
+        first_effect = output_data.get(SimulationResultKeys.TRACKER_FIRST_EFFECT)
+        if isinstance(first_effect, dict):
+            if first_effect.get("detected") and first_effect.get("time") is not None:
+                lines.append(c.LBL_FIRST_AFFECTED.format(float(first_effect["time"])))
+            elif first_effect.get("max_observed") is not None:
+                lines.append(c.LBL_NEVER_AFFECTED.format(float(first_effect["max_observed"])))
+        return lines
 
     @staticmethod
     def save_log_file(output_data: dict, sim_params: dict, 
@@ -104,8 +139,11 @@ class SimulationLogger:
                 total_time_str = str(datetime.timedelta(milliseconds=total_time_ms)).split('.')[0]
                 f.write(f"Total Time: {total_time_str}\n")
                 
-                f.write(f"Start Time: {stat_data.get(SimulationStatsKeys.START_TIME)}\n")
-                f.write(f"End Time: {datetime.datetime.now()}\n")
+                start_time = stat_data.get(SimulationStatsKeys.START_TIME)
+                f.write(f"Start Time: {start_time}\n")
+                # Same rule as the Run Details dialog: start + run time.
+                if isinstance(start_time, datetime.datetime):
+                    f.write(f"End Time: {start_time + datetime.timedelta(milliseconds=total_time_ms)}\n")
                 f.write(f"Peak RAM: {stat_data.get(SimulationStatsKeys.PEAK_RAM, 0):.1f} MB\n")
                 f.write(f"Final RAM: {stat_data.get(SimulationStatsKeys.FINAL_RAM, 0):.1f} MB\n")
                 
@@ -122,8 +160,8 @@ class SimulationLogger:
                 else:
                     f.write("No logs available.")
                     
-            print(f"Log file saved to: {log_path}")
+            logger.info(f"Log file saved to: {log_path}")
             return True
         except Exception as e:
-            print(f"Failed to save log file: {e}")
+            logger.error(f"Failed to save log file: {e}")
             return False

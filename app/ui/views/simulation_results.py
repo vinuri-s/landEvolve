@@ -3,7 +3,7 @@ from PyQt6.QtWidgets import (
     QWidget, QTabWidget, QMessageBox, QLabel, QSizePolicy
 )
 from PyQt6.QtCore import QTimer, Qt
-import os
+from app.ui.themes import results_tab_bar_style
 from app.ui.window_manager import WindowManager
 from app.core.constants import (
     SimulationResultsWindowConsts, SimulationResultKeys
@@ -28,8 +28,6 @@ class SimulationResultsWindow(QMainWindow):
         self.simulation_controller = controller
         self.output_data = None
         self.image_paths = {} # To support legacy accessor if any
-        
-        self.image_paths = {} # To support legacy accessor if any
         self.final_stats_data = {}
         
         # Setup Initial UI (Progress)
@@ -50,6 +48,13 @@ class SimulationResultsWindow(QMainWindow):
         self.simulation_worker.error_occurred.connect(self.on_simulation_error)
         self.simulation_worker.start()
 
+    def is_running(self) -> bool:
+        """True while this window's simulation or 3D build is still working."""
+        if self.simulation_worker is not None and self.simulation_worker.isRunning():
+            return True
+        view_3d = getattr(self, "view_3d", None)
+        return view_3d is not None and view_3d.is_busy()
+
     def on_simulation_finished(self, result):
         self.progress_tracker.stop_tracking()
         self.final_stats_data, log_messages = self.progress_tracker.get_stats_data()
@@ -64,12 +69,13 @@ class SimulationResultsWindow(QMainWindow):
         # Switch to Results UI
         self.init_results_ui()
         
-        # Generate 3D content in background/foreground
-        self.view_3d.generate_and_load(self.sim_params, self.output_data, self.simulation_controller)
+        # Build the 3D view in the background; it loads when ready.
+        self.view_3d.generate_and_load(
+            self.output_data.get(SimulationResultKeys.OUTPUT_DIR), self.simulation_controller)
 
     def on_simulation_error(self, error):
         self.progress_tracker.set_error_state(str(error))
-        QMessageBox.critical(self, "Simulation Failed", str(error))
+        QMessageBox.critical(self, SimulationResultsWindowConsts.TITLE_SIMULATION_FAILED, str(error))
 
     def init_results_ui(self):
         """Builds the Tabbed UI."""
@@ -80,39 +86,22 @@ class SimulationResultsWindow(QMainWindow):
 
         # Tabs
         self.tabs = QTabWidget()
-        # Force all tab headers to have exactly the same width
-        self.tabs.setStyleSheet("""
-            QTabBar::tab {
-                width: 140px;
-                height: 28px;
-                font-size: 12px;
-                font-weight: bold;
-                background-color: #d0d0d0;
-                color: #333333;
-                border: 1px solid #aaaaaa;
-                border-bottom: none;
-                padding: 3px 8px;
-            }
-            QTabBar::tab:selected {
-                background-color: #006400;
-                color: #ffffff;
-                border-color: #004d00;
-                border-bottom: 2px solid #006400;
-            }
-            QTabBar::tab:hover:!selected {
-                background-color: #008000;
-                color: #ffffff;
-            }
-        """)
-        # Headline numbers ("how much changed?") above every tab, so the
-        # answer is visible before the reader opens any map.
-        summary = (self.output_data or {}).get(SimulationResultKeys.SUMMARY)
-        if summary:
-            from app.ui.widgets.summary_banner import SummaryBanner
-            main_layout.addWidget(SummaryBanner(summary))
-
+        # Equal-width tabs; selected in green, the rest in theme colours.
+        self.tabs.setStyleSheet(results_tab_bar_style())
+        # Run details (settings used, run time, memory) as a small info button
+        # at the right end of the tab row: reads as "information", not as
+        # navigation, and takes no height from the maps.
+        self.btn_stats = QPushButton(SimulationResultsWindowConsts.BTN_SHOW_STATS)
+        self.btn_stats.setToolTip(SimulationResultsWindowConsts.TT_SHOW_STATS)
+        self.btn_stats.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_stats.clicked.connect(self.show_stats_dialog)
+        corner = QWidget()
+        corner_layout = QHBoxLayout(corner)
+        corner_layout.setContentsMargins(0, 0, 2, 2)
+        corner_layout.addWidget(self.btn_stats)
+        self.tabs.setCornerWidget(corner, Qt.Corner.TopRightCorner)
         main_layout.addWidget(self.tabs)
-        
+
         # --- Tab 1: 2D Visualization (Carousel) ---
         self.tab_2d = Carousel2DWidget(self.image_paths, self.simulation_controller)
         self.tabs.addTab(self.tab_2d, SimulationResultsWindowConsts.TAB_2D_VISUALIZATION)
@@ -130,20 +119,24 @@ class SimulationResultsWindow(QMainWindow):
         # --- Tab 5: Feature Tracking Map (interactive, only when a feature was tracked) ---
         self._add_feature_tracking_map_tab()
 
-        # --- Tab 6: Scientific Analysis plots (last) ---
+        # --- Tab 6: Analysis Plots (last) ---
         self._add_analysis_tab()
 
         # Bottom Button Area
         button_layout = QHBoxLayout()
-        
-        self.btn_stats = QPushButton(SimulationResultsWindowConsts.BTN_SHOW_STATS)
-        self.btn_stats.clicked.connect(self.show_stats_dialog)
-        button_layout.addWidget(self.btn_stats)
-        
-        button_layout.addStretch()
-        
         self.btn_close = QPushButton(SimulationResultsWindowConsts.BTN_CLOSE)
         self.btn_close.clicked.connect(self.close)
+
+        # Headline numbers ("how much changed?") as one slim line, centred in
+        # the window: always visible, but taking no height from the maps. A
+        # spacer as wide as Close balances the bar so the line sits mid-window.
+        summary = (self.output_data or {}).get(SimulationResultKeys.SUMMARY)
+        if summary:
+            from app.ui.widgets.summary_banner import SummaryBanner
+            button_layout.addSpacing(self.btn_close.sizeHint().width())
+            button_layout.addWidget(SummaryBanner(summary), 1)
+        else:
+            button_layout.addStretch()
         button_layout.addWidget(self.btn_close)
         
         main_layout.addLayout(button_layout)
@@ -162,7 +155,7 @@ class SimulationResultsWindow(QMainWindow):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        if timeline_html and os.path.exists(timeline_html):
+        if self.simulation_controller.result_file_exists(timeline_html):
             web_view = QWebEngineView()
             web_view.setUrl(QUrl.fromLocalFile(timeline_html))
             layout.addWidget(web_view)
@@ -184,7 +177,7 @@ class SimulationResultsWindow(QMainWindow):
         layout = QVBoxLayout(container)
         layout.setContentsMargins(0, 0, 0, 0)
 
-        if terrain_timeline_html and os.path.exists(terrain_timeline_html):
+        if self.simulation_controller.result_file_exists(terrain_timeline_html):
             web_view = QWebEngineView()
             web_view.setUrl(QUrl.fromLocalFile(terrain_timeline_html))
             layout.addWidget(web_view)
@@ -203,7 +196,7 @@ class SimulationResultsWindow(QMainWindow):
         from PyQt6.QtCore import QUrl
 
         tracker_timeline_html = self.image_paths.get(SimulationResultKeys.TRACKER_TIMELINE_HTML)
-        if not (tracker_timeline_html and os.path.exists(tracker_timeline_html)):
+        if not self.simulation_controller.result_file_exists(tracker_timeline_html):
             return
 
         container = QWidget()
@@ -224,14 +217,12 @@ class SimulationResultsWindow(QMainWindow):
         """Adds the scientific-analysis gallery tab."""
         from app.ui.widgets.visualization_tabs.analysis_gallery import AnalysisGalleryWidget
 
-        plots = [
-            ("Erosion / Deposition Map", self.image_paths.get(SimulationResultKeys.MASK_PLOT)),
-            ("Profiles: How Much the Ground Changed", self.image_paths.get(SimulationResultKeys.PROFILE_PLOT)),
-            ("Onset and Peak of Landscape Change", self.image_paths.get(SimulationResultKeys.CHANGE_EVENTS_PLOT)),
-            ("Soil / Alluvium Thickness", self.image_paths.get(SimulationResultKeys.SOIL_THICKNESS_PLOT)),
-            ("Sediment Budget Over Time", self.image_paths.get(SimulationResultKeys.FLUX_PLOT)),
-            ("Drainage Network", self.image_paths.get(SimulationResultKeys.DRAINAGE_NETWORK_PLOT)),
-        ]
+        # Only the plots this run actually produced.
+        plots = []
+        for key, title, description in SimulationResultsWindowConsts.ANALYSIS_PLOTS:
+            path = self.image_paths.get(key)
+            if self.simulation_controller.result_file_exists(path):
+                plots.append((title, path, description))
 
         gallery = AnalysisGalleryWidget(plots)
         self.tabs.addTab(gallery, SimulationResultsWindowConsts.TAB_ANALYSIS)

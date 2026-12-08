@@ -1,4 +1,4 @@
-"""Headline-numbers banner shown above the results tabs.
+"""Headline-numbers line shown in the results window's bottom bar.
 
 Gives a reader the answer to "how much changed?" in plain words before they
 open any map: volume of material removed and laid down, the deepest lowering
@@ -7,7 +7,9 @@ sediment (the same classes as the Erosion / Deposition Map).
 """
 
 from PyQt6.QtCore import Qt
-from PyQt6.QtWidgets import QFrame, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PyQt6.QtWidgets import QLabel, QSizePolicy
+
+from app.core.constants import SummaryBannerConsts
 
 
 def format_volume(m3):
@@ -35,70 +37,57 @@ def format_depth(m):
     return f"{m * 1000:.1f} mm"
 
 
-def _card(value, label, tooltip, accent):
-    frame = QFrame()
-    frame.setObjectName("summaryCard")
-    frame.setStyleSheet(
-        "QFrame#summaryCard { background: #ffffff; border: 1px solid #cfcfcf;"
-        f" border-left: 5px solid {accent}; border-radius: 4px; }}"
-    )
-    frame.setToolTip(tooltip)
-    lay = QVBoxLayout(frame)
-    lay.setContentsMargins(10, 6, 10, 6)
-    lay.setSpacing(1)
-    v = QLabel(value)
-    v.setStyleSheet("font-size: 17px; font-weight: bold; color: #222; border: none;")
-    lab = QLabel(label)
-    lab.setStyleSheet("font-size: 11px; color: #555; border: none;")
-    lab.setWordWrap(True)
-    lay.addWidget(v)
-    lay.addWidget(lab)
-    return frame
+# Marker colours for the removed / laid-down dots. Mid-tone red and blue that
+# stay readable on both the light (#F0F0F0) and dark (#353535) theme
+# backgrounds; all other text uses the theme's own text colour.
+ERODED_COLOUR = "#d6604d"
+DEPOSITED_COLOUR = "#4393c3"
 
 
-class SummaryBanner(QWidget):
-    """Row of headline cards built from the runner's ``summary`` dict."""
+class SummaryBanner(QLabel):
+    """One slim line of headline numbers for the results window's bottom bar.
+
+    Built from the runner's ``summary`` dict. It takes no canvas height (it
+    sits beside the Close button) and inherits the theme's text and
+    background colours, so it reads in both light and dark mode. Hover for
+    what each number means.
+    """
 
     def __init__(self, summary, parent=None):
         super().__init__(parent)
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 4)
-        lay.setSpacing(8)
-
         years = summary.get("period_years", 0)
         area = summary.get("area_km2", 0)
-        intro = QLabel(f"<b>In {years:g} years</b><br>"
-                       f"<span style='color:#555'>across {area:,.1f} km²</span>")
-        intro.setAlignment(Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft)
-        intro.setStyleSheet("font-size: 13px; padding-right: 6px;")
-        lay.addWidget(intro)
+        eroded = format_volume(summary.get("eroded_volume_m3", 0))
+        deposited = format_volume(summary.get("deposited_volume_m3", 0))
+        deepest = format_depth(summary.get("max_lowering_m", 0))
+        pct_e = summary.get("pct_eroding", 0)
+        pct_d = summary.get("pct_depositing", 0)
+        pct_s = summary.get("pct_stable", 0)
+        stable_t = format_depth(summary.get("stable_threshold_m", 0))
 
-        lay.addWidget(_card(
-            format_volume(summary.get("eroded_volume_m3", 0)),
-            "of material removed (eroded)",
-            "Total volume of ground lost from every cell that was lowered.",
-            "#b2182b"))
-        lay.addWidget(_card(
-            format_volume(summary.get("deposited_volume_m3", 0)),
-            "of sediment laid down (deposited)",
-            "Total volume added to every cell that was raised by sediment.",
-            "#2166ac"))
-        lay.addWidget(_card(
-            format_depth(summary.get("max_lowering_m", 0)),
-            "deepest lowering of the ground",
-            "The biggest drop in ground height at any single spot "
-            "(see the Profiles plot in Scientific Analysis).",
-            "#7f0000"))
-        stable_t = summary.get("stable_threshold_m", 0)
-        lay.addWidget(_card(
-            f"{summary.get('pct_eroding', 0):.0f}% eroded · "
-            f"{summary.get('pct_depositing', 0):.0f}% gained",
-            f"of the area — {summary.get('pct_stable', 0):.0f}% stayed stable "
-            f"(changed less than {format_depth(stable_t)})",
-            "Share of the area in each class of the Erosion / Deposition Map.",
-            "#666666"))
+        dot = "<span style='color:{c}'>&#9679;</span>"
+        sep = "&nbsp;&middot;&nbsp;"
+        area_txt = f"{area:,.0f}" if area >= 10 else f"{area:,.1f}"
+        self.setText(SummaryBannerConsts.LINE.format(
+            years=years, area=area_txt, sep=sep, eroded=eroded, deposited=deposited,
+            deepest=deepest, pct_e=pct_e, pct_d=pct_d,
+            eroded_dot=dot.format(c=ERODED_COLOUR),
+            deposited_dot=dot.format(c=DEPOSITED_COLOUR),
+        ))
+        self.setTextFormat(Qt.TextFormat.RichText)
+        # Centred between the bottom-bar buttons. Only the font size is set
+        # here, so text and background still come from the theme.
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setStyleSheet("font-size: 14px;")
+
+        values = dict(years=years, area=area, eroded=eroded, deposited=deposited,
+                      deepest=deepest, pct_e=pct_e, pct_d=pct_d, pct_s=pct_s,
+                      stable_t=stable_t)
+        tip = [line.format(**values) for line in SummaryBannerConsts.TIP_LINES]
         if summary.get("uplift_removed"):
-            note = QLabel("Tectonic uplift\nexcluded")
-            note.setStyleSheet("font-size: 10px; color: #777;")
-            lay.addWidget(note)
-        lay.addStretch()
+            tip.append(SummaryBannerConsts.TIP_UPLIFT_REMOVED)
+        self.setToolTip("\n".join(tip))
+        # Never force the window wider: if space runs out the line is cut,
+        # and the full numbers stay available in the tooltip.
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)

@@ -42,3 +42,6 @@ app/data/db/*.db-wal
 dist/
 build/
 logs/*.log
+
+# Local usability-test datasets and previews (not for the repo)
+usability_test/

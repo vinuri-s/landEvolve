@@ -15,7 +15,13 @@ never mislabelled with a wrong distance.
 
 import math
 
+import numpy as np
+from matplotlib.colors import LightSource
 from matplotlib.ticker import FixedLocator, FixedFormatter, NullLocator
+
+from app.core.logging.manager import LogManager
+
+logger = LogManager.get_logger("engine")
 
 _NICE = (1.0, 2.0, 2.5, 5.0)
 
@@ -51,14 +57,39 @@ def _fmt(value_m, use_km):
     return f"{v:.1f}".rstrip("0").rstrip(".")
 
 
+def hillshade(elevation, shape=None):
+    """Grayscale shaded relief (0-1) of `elevation`, the one sun angle used by
+    every map in the app (light from the north-west, 45 degrees up, 2x
+    vertical exaggeration). NoData (NaN) is filled with the lowest real
+    elevation so the mask edge doesn't read as a cliff."""
+    z = np.asarray(elevation, dtype=float)
+    if shape is not None:
+        z = z.reshape(shape)
+    fill = np.nanmin(z) if np.isfinite(z).any() else 0.0
+    return LightSource(azdeg=315, altdeg=45).hillshade(np.nan_to_num(z, nan=fill), vert_exag=2.0)
+
+
+def draw_hillshade(ax, elevation, shape=None, light=False):
+    """Draw the hillshade of `elevation` on `ax` as a gray underlay; the
+    caller draws its data semi-transparently on top. `light=True` fades it
+    to pale grays (no dark shadows), for maps whose data is thin lines or
+    small patches that would otherwise get lost in the shading."""
+    hs = hillshade(elevation, shape)
+    if light:
+        ax.imshow(0.74 + 0.26 * hs, cmap="gray", vmin=0.0, vmax=1.0)
+    else:
+        ax.imshow(hs, cmap="gray")
+
+
 def cell_size_from_tif(path):
     """(dx, dy) in metres from a GeoTIFF, or None if its CRS isn't projected
     in metres (geographic degrees, unknown CRS, or no file)."""
+    import os
+    import rasterio
+    from rasterio.errors import RasterioError
+    if not path or not os.path.exists(path):
+        return None
     try:
-        import os
-        import rasterio
-        if not path or not os.path.exists(path):
-            return None
         with rasterio.open(path) as src:
             crs = src.crs
             if crs is None or not crs.is_projected:
@@ -68,7 +99,8 @@ def cell_size_from_tif(path):
                 return None
             dx, dy = src.res
             return float(abs(dx)), float(abs(dy))
-    except Exception:
+    except (OSError, RasterioError, ValueError) as e:
+        logger.warning(f"Could not read the cell size of {path}: {e}")
         return None
 
 
@@ -150,8 +182,8 @@ def apply_map_axes(ax, shape, cell_size, scale_bar=True, north_arrow=True):
                 bar.patch.set_alpha(0.8)
                 bar.patch.set_edgecolor("0.6")
                 ax.add_artist(bar)
-        except Exception:
-            pass
+        except Exception as e:  # cosmetic only; the map is still usable
+            logger.warning(f"Scale bar skipped: {e}")
 
     if north_arrow:
         ax.annotate(

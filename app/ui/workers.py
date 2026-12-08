@@ -46,3 +46,23 @@ class SimulationWorker(QThread):
             
     def callback(self, percent, message):
         self.progress_updated.emit(percent, message)
+
+
+class TaskWorker(QThread):
+    """Runs one function in a background thread and emits its return value
+    (or the error text), so slow non-simulation work such as building the 3D
+    view doesn't freeze the window."""
+    done = pyqtSignal(object)
+    failed = pyqtSignal(str)
+
+    def __init__(self, fn, *args, **kwargs):
+        super().__init__()
+        self._fn, self._args, self._kwargs = fn, args, kwargs
+
+    def run(self):
+        try:
+            self.done.emit(self._fn(*self._args, **self._kwargs))
+        except Exception as e:
+            import traceback
+            traceback.print_exc()
+            self.failed.emit(str(e))
