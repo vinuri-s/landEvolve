@@ -106,10 +106,9 @@ class SimulationStatsKeys:
 
 class SimulationResultsWindowConsts:
     """
-    Presentation strings (window titles, tab names, button texts) for the SimulationResultsWindow.
+    Presentation strings (tab names, button texts) for one run's view
+    (SimulationRunView), shown as a tab of the main window.
     """
-    WINDOW_TITLE_PROGRESS = "Simulation Progress"
-    WINDOW_TITLE_RESULTS = "Simulation Results"
     TAB_2D_VISUALIZATION = "2D Visualization"
     TAB_3D_VISUALIZATION = "3D Visualization"
     TAB_TIMELINE = "Erosion Timeline"
@@ -121,7 +120,8 @@ class SimulationResultsWindowConsts:
     LBL_ANALYSIS_NOT_AVAILABLE = "No analysis plots available for this simulation."
     BTN_SHOW_STATS = "ⓘ Run Details"
     TT_SHOW_STATS = "Settings used for this run, plus run time and memory."
-    BTN_CLOSE = "Close"
+    BTN_CLOSE = "Close This Run"
+    TT_CLOSE = "Close this run's tab. Its files stay in the output folder."
     TITLE_SIMULATION_FAILED = "Simulation Failed"
 
     # The Analysis Plots tab: (result key, title, one-line description), in
@@ -163,7 +163,7 @@ class AnalysisGalleryConsts:
 class SummaryBannerConsts:
     """
     Presentation strings for the SummaryBanner (the headline-numbers line in
-    the results window). Filled in with str.format.
+    a run's results view). Filled in with str.format.
     """
     LINE = ("<b>{years:g} yr</b>, {area} km²:&nbsp;&nbsp;"
             "{eroded_dot} <b>{eroded}</b> removed{sep}"
@@ -331,6 +331,20 @@ class SimulationWindowConsts:
     Presentation strings for the Simulation Setup window (only those shared
     with other screens, or worth keeping in one place).
     """
+    WINDOW_TITLE = "Simulation Setup"
+    # One window: the Setup tab, then one closable tab per run.
+    TAB_SETUP = "Setup"
+    RUN_TAB = "Run {n} · {dem}"
+    RUN_TAB_RUNNING = "Run {n} · {dem} (running…)"
+    RUN_TAB_FAILED = "Run {n} · {dem} (failed)"
+    RUN_TAB_TOOLTIP = "DEM: {dem_path}"
+    WINDOW_TITLE_RUN = "Simulation Results · Run {n}"
+    TITLE_RUN_STILL_GOING = "Run Still Going"
+    MSG_CLOSE_RUNNING_TAB = ("This run is still going. If you close its tab, it keeps running "
+                             "in the background and its results are still saved to the output "
+                             "folder, but they won't be shown here.\n\nClose the tab?")
+    MSG_QUIT_WITH_RUNS = ("{count} run(s) still going. If you close the app now, they stop and "
+                          "their results are lost.\n\nClose anyway?")
     # "Water Leaves Through:" options; they start with BoundaryModes.LABELS.
     DRAINAGE_ONE_OUTLET = f"{BoundaryModes.LABELS[BoundaryModes.CATCHMENT]} (a river basin or catchment)"
     DRAINAGE_EVERY_EDGE = f"{BoundaryModes.LABELS[BoundaryModes.OPEN]} (a whole mountain or volcano)"

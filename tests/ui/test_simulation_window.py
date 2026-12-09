@@ -140,3 +140,110 @@ def test_dem_preview_labels_resolution_in_crs_units(window, dem_path):
     window.input_tiff_path = dem_path
     window._show_dem_info(dem_path)
     assert "Resolution: 10.0 m" in window.dem_info_label.text()
+
+
+# --- Runs open as tabs beside Setup -------------------------------------
+
+from PyQt6.QtCore import pyqtSignal  # noqa: E402
+from PyQt6.QtWidgets import QMessageBox, QWidget  # noqa: E402
+
+from app.ui.views.simulation_window import simulation_window as sw_module  # noqa: E402
+
+
+class FakeRunView(QWidget):
+    """Stands in for a real run: no simulation, state set by the test."""
+    RUNNING, FINISHED, FAILED = "running", "finished", "failed"
+    state_changed = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
+    def __init__(self, sim_params, controller, parent=None):
+        super().__init__(parent)
+        self.state = self.RUNNING
+        self.running = True
+        self.detached = False
+
+    def is_running(self):
+        return self.running
+
+    def detach(self):
+        self.detached = True
+
+    def finish(self):
+        self.running = False
+        self.state = self.FINISHED
+        self.state_changed.emit(self.state)
+
+
+@pytest.fixture
+def fake_runs(monkeypatch):
+    monkeypatch.setattr(sw_module, "SimulationRunView", FakeRunView)
+
+
+def answer(monkeypatch, button):
+    asked = []
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: asked.append(a) or button)
+    return asked
+
+
+def start_run(window, dem="C:/data/castle_hill.tif"):
+    window.show_simulation_results({"input_tiff_path": dem})
+    return window.tabs.currentWidget()
+
+
+def test_setup_is_a_tab_that_cannot_be_closed(window):
+    assert window.tabs.count() == 1
+    assert window.tabs.tabText(0) == "Setup"
+    assert window.tabs.tabBar().tabButton(0, sw_module.QTabBar.ButtonPosition.RightSide) is None
+
+
+def test_a_run_opens_in_its_own_tab_and_setup_stays(window, fake_runs):
+    view = start_run(window)
+    assert window.tabs.count() == 2
+    assert window.tabs.currentIndex() == 1
+    assert window.tabs.tabText(1) == "Run 1 · castle_hill (running…)"
+    assert window.windowTitle() == "Simulation Results · Run 1"
+
+    view.finish()
+    assert window.tabs.tabText(1) == "Run 1 · castle_hill"
+
+    window.tabs.setCurrentIndex(0)
+    assert window.windowTitle() == "Simulation Setup"
+
+    second = start_run(window, "C:/data/other.tif")
+    assert window.tabs.tabText(2) == "Run 2 · other (running…)"
+    second.finish()  # a run left going would make closing the window ask
+
+
+def test_closing_a_finished_run_needs_no_question(window, fake_runs, monkeypatch):
+    asked = answer(monkeypatch, QMessageBox.StandardButton.Yes)
+    view = start_run(window)
+    view.finish()
+    view.close_requested.emit()
+    assert window.tabs.count() == 1
+    assert not asked
+
+
+def test_closing_a_running_run_asks_first(window, fake_runs, monkeypatch):
+    view = start_run(window)
+
+    answer(monkeypatch, QMessageBox.StandardButton.No)
+    window.tabs.tabCloseRequested.emit(1)
+    assert window.tabs.count() == 2 and not view.detached
+
+    answer(monkeypatch, QMessageBox.StandardButton.Yes)
+    window.tabs.tabCloseRequested.emit(1)
+    assert window.tabs.count() == 1
+    # Kept alive until it finishes, then let go.
+    assert view.detached and view in window._detached_runs
+    view.finish()
+    window._release_finished_runs()
+    assert not window._detached_runs
+
+
+def test_quitting_with_a_run_going_can_be_cancelled(window, fake_runs, monkeypatch):
+    start_run(window)
+    asked = answer(monkeypatch, QMessageBox.StandardButton.No)
+    window.show()
+    window.close()
+    assert asked and window.isVisible()
+    window.tabs.currentWidget().finish()

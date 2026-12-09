@@ -43,7 +43,7 @@ def shade(color: QColor, percent: int = 115) -> QColor:
 
 
 def results_tab_bar_style() -> str:
-    """Stylesheet for the results window's tabs: equal-width tabs, the
+    """Stylesheet for a run's result tabs: equal-width tabs, the
     selected one in the app's green, the others in the theme's own button
     colours so they read in both light and dark mode."""
     button = palette_color(QPalette.ColorRole.Button)
@@ -154,3 +154,41 @@ class ThemeManager:
         QHeaderView::section { background-color: #E0E0E0; color: black; padding: 4px; }
         QLabel[secondary="true"] { color: #555555; }
         """
+
+
+def run_tab_bar_style() -> str:
+    """Stylesheet for the main window's top tabs (Setup, Run 1, Run 2 ...):
+    larger than the result tabs inside a run, with the open tab joined to
+    the page below and marked by a green line, so the two tab levels read
+    as "which run" above "which view". Colours follow the theme."""
+    window = palette_color(QPalette.ColorRole.Window)
+    base = shade(window, 108)
+    border = shade(window, 135).name()
+    text = palette_color(QPalette.ColorRole.WindowText)
+    muted = QColor(text)
+    muted.setAlphaF(0.7)
+    return f"""
+        QTabBar::tab {{
+            min-width: 110px;
+            height: 34px;
+            padding: 0px 10px 0px 16px;
+            margin-right: 3px;
+            font-size: 13px;
+            font-weight: 600;
+            color: {muted.name(QColor.NameFormat.HexArgb)};
+            background-color: {base.name()};
+            border: 1px solid {border};
+            border-bottom: none;
+            border-top-left-radius: 6px;
+            border-top-right-radius: 6px;
+        }}
+        QTabBar::tab:selected {{
+            color: {text.name()};
+            background-color: {window.name()};
+            border-top: 3px solid {ACCENT_GREEN_HOVER};
+        }}
+        QTabBar::tab:hover:!selected {{
+            color: {text.name()};
+            background-color: {shade(window, 118).name()};
+        }}
+    """

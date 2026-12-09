@@ -1,4 +1,4 @@
-"""Headline-numbers line shown in the results window's bottom bar.
+"""Headline-numbers line shown in the run's results bottom bar.
 
 Gives a reader the answer to "how much changed?" in plain words before they
 open any map: volume of material removed and laid down, the deepest lowering
@@ -45,7 +45,7 @@ DEPOSITED_COLOUR = "#4393c3"
 
 
 class SummaryBanner(QLabel):
-    """One slim line of headline numbers for the results window's bottom bar.
+    """One slim line of headline numbers for the run's results bottom bar.
 
     Built from the runner's ``summary`` dict. It takes no canvas height (it
     sits beside the Close button) and inherits the theme's text and

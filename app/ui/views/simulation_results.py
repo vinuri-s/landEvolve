@@ -1,10 +1,9 @@
 from PyQt6.QtWidgets import (
-    QMainWindow, QVBoxLayout, QHBoxLayout, QPushButton,
+    QVBoxLayout, QHBoxLayout, QPushButton,
     QWidget, QTabWidget, QMessageBox, QLabel, QSizePolicy
 )
-from PyQt6.QtCore import QTimer, Qt
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal
 from app.ui.themes import results_tab_bar_style
-from app.ui.window_manager import WindowManager
 from app.core.constants import (
     SimulationResultsWindowConsts, SimulationResultKeys
 )
@@ -14,33 +13,60 @@ from app.ui.widgets.progress_tracker import ProgressTrackerWidget
 from app.ui.widgets.visualization_tabs.carousel_2d import Carousel2DWidget
 from app.ui.widgets.visualization_tabs.three_d_window import ThreeDView
 
-class SimulationResultsWindow(QMainWindow):
+
+class SimulationRunView(QWidget):
     """
-    Displays simulation results in a unified window with 2D (Carousel) and 3D (Interactive) views.
-    Runs the simulation first, then displays results.
+    One simulation run, shown as a tab of the main window next to Setup.
+    Starts the run straight away and shows its progress; once it finishes,
+    the progress is swapped for the results (2D, 3D, timelines, analysis).
+
+    state_changed emits RUNNING, FINISHED or FAILED so the main window can
+    label the tab; close_requested asks the main window to close this tab.
     """
+    RUNNING, FINISHED, FAILED = "running", "finished", "failed"
+
+    state_changed = pyqtSignal(str)
+    close_requested = pyqtSignal()
+
     def __init__(self, sim_params, controller, parent=None):
         super().__init__(parent)
-        self.setWindowTitle(SimulationResultsWindowConsts.WINDOW_TITLE_PROGRESS)
-        
-        WindowManager.load_window_state(self)
         self.sim_params = sim_params
         self.simulation_controller = controller
         self.output_data = None
-        self.image_paths = {} # To support legacy accessor if any
+        self.image_paths = {}
         self.final_stats_data = {}
-        
+        self.state = self.RUNNING
+        # Set when the tab is closed while the run is still going: the run
+        # finishes and saves its files and log, but builds no results view.
+        self._detached = False
+
+        self._layout = QVBoxLayout(self)
+        self._layout.setContentsMargins(0, 0, 0, 0)
+        self._content = None
+
         # Setup Initial UI (Progress)
         self.progress_tracker = ProgressTrackerWidget()
-        self.setCentralWidget(self.progress_tracker)
-        
+        self._set_content(self.progress_tracker)
+
         # Start Simulation
         self.simulation_worker = None
         self.start_real_simulation()
 
+    def _set_content(self, widget):
+        """Replaces what the run view shows (progress, then results)."""
+        if self._content is not None:
+            self._layout.removeWidget(self._content)
+            self._content.deleteLater()
+        self._content = widget
+        self._layout.addWidget(widget)
+
+    def _set_state(self, state):
+        self.state = state
+        self.state_changed.emit(state)
+
     def start_real_simulation(self):
         self.progress_tracker.start_tracking()
-        
+
         from app.ui.workers import SimulationWorker
         self.simulation_worker = SimulationWorker(self.sim_params, self.simulation_controller)
         self.simulation_worker.progress_updated.connect(self.progress_tracker.handle_progress_message)
@@ -49,39 +75,56 @@ class SimulationResultsWindow(QMainWindow):
         self.simulation_worker.start()
 
     def is_running(self) -> bool:
-        """True while this window's simulation or 3D build is still working."""
+        """True while this run's simulation or 3D build is still working."""
         if self.simulation_worker is not None and self.simulation_worker.isRunning():
             return True
         view_3d = getattr(self, "view_3d", None)
         return view_3d is not None and view_3d.is_busy()
 
+    def detach(self):
+        """The tab was closed mid-run: let the run finish quietly."""
+        self._detached = True
+
+    def stop_now(self):
+        """Last resort when the app quits mid-run: the simulation can't be
+        cancelled cleanly, so its thread is ended outright."""
+        view_3d = getattr(self, "view_3d", None)
+        for worker in (self.simulation_worker, getattr(view_3d, "_worker", None)):
+            if worker is not None and worker.isRunning():
+                worker.terminate()
+                worker.wait(3000)
+
     def on_simulation_finished(self, result):
         self.progress_tracker.stop_tracking()
         self.final_stats_data, log_messages = self.progress_tracker.get_stats_data()
-            
+
         self.output_data = result
         self.image_paths = result
-        self.setWindowTitle(SimulationResultsWindowConsts.WINDOW_TITLE_RESULTS)
-        
+
         # Save full log file using our central writer class
         SimulationLogger.save_log_file(self.output_data, self.sim_params, self.final_stats_data, log_messages)
-        
+        if self._detached:
+            return
+
         # Switch to Results UI
         self.init_results_ui()
-        
+        self._set_state(self.FINISHED)
+
         # Build the 3D view in the background; it loads when ready.
         self.view_3d.generate_and_load(
             self.output_data.get(SimulationResultKeys.OUTPUT_DIR), self.simulation_controller)
 
     def on_simulation_error(self, error):
         self.progress_tracker.set_error_state(str(error))
+        if self._detached:
+            return
+        self._set_state(self.FAILED)
         QMessageBox.critical(self, SimulationResultsWindowConsts.TITLE_SIMULATION_FAILED, str(error))
 
     def init_results_ui(self):
         """Builds the Tabbed UI."""
-        # Create new central widget
         central_widget = QWidget()
-        self.setCentralWidget(central_widget)
+        self._set_content(central_widget)
         main_layout = QVBoxLayout(central_widget)
 
         # Tabs
@@ -125,7 +168,8 @@ class SimulationResultsWindow(QMainWindow):
         # Bottom Button Area
         button_layout = QHBoxLayout()
         self.btn_close = QPushButton(SimulationResultsWindowConsts.BTN_CLOSE)
-        self.btn_close.clicked.connect(self.close)
+        self.btn_close.setToolTip(SimulationResultsWindowConsts.TT_CLOSE)
+        self.btn_close.clicked.connect(self.close_requested.emit)
 
         # Headline numbers ("how much changed?") as one slim line, centred in
         # the window: always visible, but taking no height from the maps. A
@@ -231,7 +275,3 @@ class SimulationResultsWindow(QMainWindow):
         """Calculates stats and shows the dialog."""
         dlg = SimulationStatsDialog(self.final_stats_data, self.sim_params, self.output_data, self)
         dlg.exec()
-
-    def closeEvent(self, event):
-        WindowManager.save_window_state(self)
-        super().closeEvent(event)

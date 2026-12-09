@@ -83,7 +83,7 @@ A layered architecture: `app/ui` (PyQt6 views) → `app/controllers` (thin UI-to
 
 ## 🧩 Key Modules
 
-*   **UI** (`app/ui`) — `HomeWindow` (landing screen), `SimulationWindow` (setup screen), `SimulationResultsWindow` (tabbed results — 2D, 3D, Terrain Evolution, Erosion Timeline, Feature Tracking, Analysis Plots; see [Visualizations & Plots](#-visualizations--plots)), `SimulationWorker` (background simulation thread) and `TaskWorker` (background thread for building the 3D view).
+*   **UI** (`app/ui`) — `HomeWindow` (landing screen), `SimulationWindow` (the main window: a Setup tab plus one closable tab per run), `SimulationRunView` (one run's tab: progress, then tabbed results — 2D, 3D, Terrain Evolution, Erosion Timeline, Feature Tracking, Analysis Plots; see [Visualizations & Plots](#-visualizations--plots)), `SimulationWorker` (background simulation thread) and `TaskWorker` (background thread for building the 3D view).
 *   **Controllers** (`app/controllers`) — thin handlers between views and services. `ComponentController` resolves each process's plain-language display name and "Required" badge from the database (see Data Layer).
 *   **Services** (`app/services`) — `SimulationService`, `ComponentService`, `ShapefileService`, `LithologyService`, `VegetationService`: business logic bridging the UI to data and the engine.
 *   **Engine** (`app/engine`) — the scientific core. `SimulationRunner` drives the timestep loop; `RasterModel` loads a DEM into a Landlab grid. Each process in `components.py` wraps a Landlab class or (for precipitation, vegetation, and tectonic uplift, which Landlab has no equivalent for) custom logic. They communicate only through shared grid fields, in a fixed order each step:

@@ -1,26 +1,29 @@
-from PyQt6.QtCore import Qt
+import os
+
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTableWidget,
+    QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabBar, QTableWidget,
+    QTabWidget,
     QVBoxLayout, QWidget,
 )
 from app.controllers.simulation_controller import SimulationController
 from app.controllers.component_controller import ComponentController
 from app.ui.views.dialogs.add_component import AddComponentDlg
 from app.ui.views.dialogs.component_picker import ComponentTypePickerDialog
-from app.ui.views.simulation_results import SimulationResultsWindow
+from app.ui.views.simulation_results import SimulationRunView
 from app.core.logging import log_action
 from app.core.logging.manager import LogManager
 from app.ui.views.simulation_window.map_view import MapViewWidget
-from app.ui.themes import mark_secondary_text, primary_button_style
+from app.ui.themes import mark_secondary_text, primary_button_style, run_tab_bar_style
 from app.ui.widgets.component_table import ComponentTableManager
 from app.ui.widgets.file_browse_field import FileBrowseField
 from app.ui.widgets.info_icon import make_info_icon, make_label_with_info
 from app.ui.window_manager import WindowManager
 from app.ui.validators.simulation_validator import SimulationValidator
 from app.core.constants import (
-    ComponentDataKeys, SimulationDefaults, SimulationValidatorConsts, SimulationWindowConsts,
+    ComponentDataKeys, SimulationDefaults, SimulationParamKeys, SimulationValidatorConsts, SimulationWindowConsts,
 )
 from app.core.config import Config
 
@@ -37,11 +40,15 @@ def _new_form_layout(parent):
 
 class SimulationWindow(QMainWindow):
     """
-    The main configuration screen where users set up the simulation.
-    Features:
+    The app's main window. Its first tab is Setup, where users set up the
+    simulation:
     - Input DEM selection (browsed from the user's filesystem, with map preview)
     - Component selection (Erosion, Diffusion, etc.)
     - Simulation parameters (Time steps, period)
+
+    Each run then opens in its own closable tab beside Setup (progress first,
+    then results), so the setup is always one click away and runs can be
+    compared side by side without juggling separate windows.
     """
 
     def __init__(self):
@@ -52,6 +59,14 @@ class SimulationWindow(QMainWindow):
         self.component_controller = ComponentController()
         # Absolute path to the GeoTIFF DEM the user browsed for (None until chosen).
         self.input_tiff_path = None
+        # Runs whose tab was closed while they were still going: kept alive
+        # (dropping them would destroy a running QThread and crash the app)
+        # until they finish, then released.
+        self._detached_runs = []
+        self._run_count = 0
+        self._release_timer = QTimer(self)
+        self._release_timer.setInterval(2000)
+        self._release_timer.timeout.connect(self._release_finished_runs)
 
         self.map_widget = MapViewWidget(self.web_view)
         self.table_manager = ComponentTableManager(
@@ -72,10 +87,10 @@ class SimulationWindow(QMainWindow):
     def _build_ui(self):
         """Setup steps on the left, the map preview on the right, with a
         draggable divider between them."""
-        self.setWindowTitle("Simulation Setup")
+        self.setWindowTitle(SimulationWindowConsts.WINDOW_TITLE)
         self.setMinimumSize(800, 600)
 
-        central = QWidget(self)
+        central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(12, 12, 12, 12)
         layout.setSpacing(12)
@@ -86,7 +101,18 @@ class SimulationWindow(QMainWindow):
         splitter.setSizes([300, 500])
         layout.addWidget(splitter, 1)
 
-        self.setCentralWidget(central)
+        # Setup is the first tab and can't be closed; runs are added after it.
+        self.tabs = QTabWidget(self)
+        self.tabs.setDocumentMode(True)
+        self.tabs.setTabsClosable(True)
+        self.tabs.setMovable(False)
+        self.tabs.tabBar().setStyleSheet(run_tab_bar_style())
+        self.tabs.addTab(central, SimulationWindowConsts.TAB_SETUP)
+        self.tabs.tabBar().setTabButton(0, QTabBar.ButtonPosition.RightSide, None)
+        self.tabs.tabBar().setTabButton(0, QTabBar.ButtonPosition.LeftSide, None)
+        self.tabs.tabCloseRequested.connect(self._close_run_tab_at)
+        self.tabs.currentChanged.connect(self._update_window_title)
+        self.setCentralWidget(self.tabs)
 
     def _build_setup_panel(self):
         panel = QWidget()
@@ -293,6 +319,16 @@ class SimulationWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def closeEvent(self, event):
+        running = [v for v in self._run_views() + self._detached_runs if v.is_running()]
+        if running:
+            answer = QMessageBox.question(
+                self, SimulationWindowConsts.TITLE_RUN_STILL_GOING,
+                SimulationWindowConsts.MSG_QUIT_WITH_RUNS.format(count=len(running)))
+            if answer != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+            for view in running:
+                view.stop_now()
         WindowManager.save_window_state(self)
         self.component_controller.close()
         super().closeEvent(event)
@@ -320,16 +356,78 @@ class SimulationWindow(QMainWindow):
         self.show_simulation_results(sim_params)
         
     def show_simulation_results(self, sim_params):
-        # Keep every results window whose run is still going (or that is still
-        # open): dropping the last reference would destroy its QThread while
-        # the simulation runs, which crashes the app.
-        self._results_windows = [w for w in getattr(self, "_results_windows", [])
-                                 if w.isVisible() or w.is_running()]
-        self.results_window = SimulationResultsWindow(sim_params, self.controller)
-        self._results_windows.append(self.results_window)
-        self.results_window.show()
-        self.showMinimized()
-        
+        """Starts the run in a new tab beside Setup and switches to it."""
+        self._run_count += 1
+        view = SimulationRunView(sim_params, self.controller)
+        view.run_number = self._run_count
+        dem_path = sim_params.get(SimulationParamKeys.INPUT_TIFF_PATH) or ""
+        view.dem_name = os.path.splitext(os.path.basename(dem_path))[0] or "DEM"
+        index = self.tabs.addTab(view, "")
+        self.tabs.setTabToolTip(index, SimulationWindowConsts.RUN_TAB_TOOLTIP.format(dem_path=dem_path))
+        self._label_run_tab(view)
+        view.state_changed.connect(lambda _state, v=view: self._label_run_tab(v))
+        view.close_requested.connect(lambda v=view: self._close_run_tab(v))
+        self.tabs.setCurrentIndex(index)
+
+    # ------------------------------------------------------------------
+    # Run tabs
+    # ------------------------------------------------------------------
+
+    def _run_views(self):
+        """The run tabs currently open (every tab after Setup)."""
+        return [self.tabs.widget(i) for i in range(1, self.tabs.count())]
+
+    def _label_run_tab(self, view):
+        """Tab text says which run it is and whether it is still going."""
+        index = self.tabs.indexOf(view)
+        if index < 0:
+            return
+        template = {
+            SimulationRunView.RUNNING: SimulationWindowConsts.RUN_TAB_RUNNING,
+            SimulationRunView.FAILED: SimulationWindowConsts.RUN_TAB_FAILED,
+        }.get(view.state, SimulationWindowConsts.RUN_TAB)
+        self.tabs.setTabText(index, template.format(n=view.run_number, dem=view.dem_name))
+
+    def _update_window_title(self, index):
+        view = self.tabs.widget(index)
+        if isinstance(view, SimulationRunView):
+            self.setWindowTitle(SimulationWindowConsts.WINDOW_TITLE_RUN.format(n=view.run_number))
+        else:
+            self.setWindowTitle(SimulationWindowConsts.WINDOW_TITLE)
+
+    def _close_run_tab_at(self, index):
+        view = self.tabs.widget(index)
+        if isinstance(view, SimulationRunView):
+            self._close_run_tab(view)
+
+    def _close_run_tab(self, view):
+        """Closes a run's tab. A run that is still going is asked about
+        first, then left to finish in the background (its files and log are
+        still saved); the simulation itself can't be stopped part-way."""
+        index = self.tabs.indexOf(view)
+        if index < 0:
+            return
+        if view.is_running():
+            answer = QMessageBox.question(self, SimulationWindowConsts.TITLE_RUN_STILL_GOING,
+                                          SimulationWindowConsts.MSG_CLOSE_RUNNING_TAB)
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+            view.detach()
+            self._detached_runs.append(view)
+            self._release_timer.start()
+        self.tabs.removeTab(index)
+        view.hide()
+        if view not in self._detached_runs:
+            view.deleteLater()
+
+    def _release_finished_runs(self):
+        """Lets go of closed runs once they have finished."""
+        for view in [v for v in self._detached_runs if not v.is_running()]:
+            self._detached_runs.remove(view)
+            view.deleteLater()
+        if not self._detached_runs:
+            self._release_timer.stop()
+
     def _on_map_load_finished(self, ok):
         """Re-applies overlays once the asynchronous MapLibre HTML has fully initialized."""
         if ok:
