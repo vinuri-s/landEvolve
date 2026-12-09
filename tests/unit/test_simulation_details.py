@@ -41,3 +41,32 @@ def test_log_file_holds_the_same_settings(tmp_path):
     text = (tmp_path / "simulation_details.txt").read_text(encoding="utf-8")
     assert "Water Leaves Through: Every edge" in text
     assert "=== Feature Tracking ===" in text
+
+
+def test_input_dem_section_has_path_cell_size_crs_and_area():
+    out = {"grid_size": "582 × 417", "cell_size": (45.0, 45.0), "crs": "EPSG:2193 (NZTM)",
+           "summary": {"area_km2": 291.31}, "time_steps": 10}
+    text = details({Keys.INPUT_TIFF_PATH: "C:/data/basin.tif", Keys.SIMULATION_PERIOD: 100.0,
+                    Keys.TIME_STEP: 10.0}, out)
+    assert "File: C:/data/basin.tif" in text
+    assert "Cell Size: 45 m" in text
+    assert "Coordinate System: EPSG:2193 (NZTM)" in text
+    assert "Area Simulated: 291.31 km²" in text
+    assert "Duration: 100 years" in text and "Number of Time Steps: 10" in text
+
+
+def test_log_file_summarises_results_and_condenses_steps(tmp_path):
+    out = {"output_dir": str(tmp_path),
+           "summary": {"eroded_volume_m3": 1234567.0, "deposited_volume_m3": 234567.0,
+                       "net_loss_m3": 1000000.0, "max_lowering_m": 1.3, "max_raising_m": 0.6,
+                       "pct_eroding": 57.0, "pct_stable": 41.0, "pct_depositing": 2.0,
+                       "stable_threshold_m": 0.05}}
+    log = ["[13:08:09] Loading DEM...", "[13:08:13] Step 0/3", "[13:08:16] Step 1/3",
+           "[13:08:18] Step 2/3", "[13:08:32] Saving outputs..."]
+    assert SimulationLogger.save_log_file(out, {}, {}, log)
+    text = (tmp_path / "simulation_details.txt").read_text(encoding="utf-8")
+    assert "Material Removed (eroded): 1,234,567 m³" in text
+    assert "Washed Out of the Area (removed − laid down): 1,000,000 m³" in text
+    assert "[13:08:13] Time steps 1–3 ran (13:08:13 to 13:08:18)" in text
+    assert "Step 1/3" not in text and "Saving outputs" in text
+    assert "SPACE REGIME" not in text and "Average RAM" not in text

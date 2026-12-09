@@ -56,11 +56,11 @@ Each run writes to `simulation_<N>/` inside the chosen output folder (`resources
 *   `init.png` / `final.png` / `diff.png` and matching `.tif` GeoTIFFs — elevation and change maps
 *   `mask.tif`, `drainage_network.tif`, `soil_thickness.tif` — for use in GIS software
 *   `view_3d_comparison.html`, `terrain_timeline.html`, `sediment_timeline.html` — interactive views
-*   `dem_snapshots/`, `difference_snapshots/` — the timeline frames as individual PNGs
+*   `dem_snapshots/`, `difference_snapshots/` — a GeoTIFF for year 0 and **every** time step, for GIS: the elevation, and the change since the start (m; tectonic uplift removed when it ran). File names give the step and year, e.g. `dem_003_t30.tif`. Unlike the interactive timelines, these are never thinned out, so a long run with a small time step makes many files (about 1.4 MB per step for a 240,000-cell DEM)
 *   Analysis plots (`mask.png`, `erosion_deposition_separate.png`, `flux.png`, `change_events.png`, `profiles.png`, `drainage_network.png`, `soil_thickness.png`)
 *   `input_reprojected.tif` — only if the input DEM was in degrees: the UTM grid the run actually used
 *   `feature_tracking.csv`/`.png` — only if a feature was tracked
-*   `simulation_details.txt` — the same settings as Run Details (parameters, boundary mode, feature tracking, processes), plus diagnostics, run time/memory and the run log
+*   `simulation_details.txt` — the run (ID, results folder, software versions), the input DEM (full path, grid, cell size, coordinate system, area), the settings and processes with their exact parameters, a plain results summary (volumes removed, laid down and washed out, extremes, area split), run time and peak memory, and the progress log
 
 ## 📦 Packaging
 

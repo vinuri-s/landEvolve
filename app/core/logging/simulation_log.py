@@ -1,4 +1,5 @@
 import os
+import re
 import datetime
 from app.core.constants import (
     BoundaryModes, SimulationDefaults, SimulationDetailsConsts, SimulationParamKeys,
@@ -9,6 +10,17 @@ from app.core.text_utils import humanize_pascal_case
 
 logger = LogManager.get_logger("backend")
 
+# A progress line for one time step, e.g. "[13:08:13] Step 3/10".
+_STEP_LINE = re.compile(r"^\[(\d{2}:\d{2}:\d{2})\] Step \d+/(\d+)$")
+
+
+def _num(value):
+    """A number without a needless ".0" (100.0 -> 100)."""
+    try:
+        return f"{float(value):g}"
+    except (TypeError, ValueError):
+        return value
+
 class SimulationLogger:
     """
     Handles formatting and writing detailed simulation performance statistics
@@ -17,25 +29,45 @@ class SimulationLogger:
     
     @staticmethod
     def get_formatted_details(sim_params: dict, output_data: dict) -> str:
-        """Returns a formatted string containing simulation configuration parameters."""
-        details = []
-        details.append("=== Simulation Parameters ===")
+        """The settings a run used, as text: enough to tell what was run on
+        what, and to repeat it. Shared by Run Details and simulation_details.txt."""
+        c = SimulationDetailsConsts
+        details = [c.HEADER_RUN]
+        details.append(c.LBL_SIMULATION_ID.format(sim_params.get(SimulationParamKeys.SIMULATION_NUMBER)))
+        if output_data.get(SimulationResultKeys.OUTPUT_DIR):
+            details.append(c.LBL_RESULTS_FOLDER.format(output_data[SimulationResultKeys.OUTPUT_DIR]))
+        if output_data.get(SimulationResultKeys.SOFTWARE):
+            details.append(c.LBL_SOFTWARE.format(output_data[SimulationResultKeys.SOFTWARE]))
 
-        # We handle safely retrieving values that might not exist yet
-        input_path = sim_params.get(SimulationParamKeys.INPUT_TIFF_PATH, 'Unknown')
-        details.append(f"Input Data: {os.path.basename(input_path) if isinstance(input_path, str) else 'Unknown'}")
+        details.append(c.HEADER_INPUT)
+        input_path = sim_params.get(SimulationParamKeys.INPUT_TIFF_PATH)
+        details.append(c.LBL_DEM_FILE.format(input_path if isinstance(input_path, str) else "Unknown"))
+        grid_size = output_data.get(SimulationResultKeys.GRID_SIZE)
+        if grid_size:
+            details.append(c.LBL_GRID.format(grid_size))
+        cell = output_data.get(SimulationResultKeys.CELL_SIZE)
+        if cell:
+            dx, dy = cell
+            details.append(c.LBL_CELL_SIZE.format(f"{dx:g} m" if dx == dy else f"{dx:g} × {dy:g} m"))
+        if output_data.get(SimulationResultKeys.CRS):
+            details.append(c.LBL_CRS.format(output_data[SimulationResultKeys.CRS]))
+        if output_data.get(SimulationResultKeys.WAS_REPROJECTED):
+            details.append(c.NOTE_REPROJECTED)
+        summary = output_data.get(SimulationResultKeys.SUMMARY) or {}
+        if summary.get("area_km2"):
+            details.append(c.LBL_AREA.format(summary["area_km2"]))
 
-        details.append(f"Grid Size: {output_data.get(SimulationResultKeys.GRID_SIZE, 'Unknown')}")
-        details.append(f"Duration: {sim_params.get(SimulationParamKeys.SIMULATION_PERIOD)} years")
-        details.append(f"Time Step: {sim_params.get(SimulationParamKeys.TIME_STEP)} years")
-        details.append(f"Simulation ID: {sim_params.get(SimulationParamKeys.SIMULATION_NUMBER)}")
+        details.append(c.HEADER_SETTINGS)
+        details.append(c.LBL_DURATION.format(_num(sim_params.get(SimulationParamKeys.SIMULATION_PERIOD))))
+        details.append(c.LBL_TIME_STEP.format(_num(sim_params.get(SimulationParamKeys.TIME_STEP))))
+        if output_data.get(SimulationResultKeys.TIME_STEPS):
+            details.append(c.LBL_STEPS.format(output_data[SimulationResultKeys.TIME_STEPS]))
         boundary = sim_params.get(SimulationParamKeys.BOUNDARY_MODE, BoundaryModes.CATCHMENT)
-        details.append(SimulationDetailsConsts.LBL_BOUNDARY.format(
-            BoundaryModes.LABELS.get(boundary, boundary)))
+        details.append(c.LBL_BOUNDARY.format(BoundaryModes.LABELS.get(boundary, boundary)))
 
         details.extend(SimulationLogger._feature_tracking_lines(sim_params, output_data))
 
-        details.append("\n=== Processes Used ===")
+        details.append(c.HEADER_PROCESSES)
         components = sim_params.get(SimulationParamKeys.SELECTED_COMPONENTS, [])
         if not components:
             details.append("None")
@@ -46,38 +78,58 @@ class SimulationLogger:
                     # Plain-language name (e.g. "Erosion & Sediment Transport"),
                     # matching what the picker/table show -- not the raw
                     # internal Landlab class name (e.g. "SpaceComponent").
-                    c_name = c_obj.display_name or humanize_pascal_case(c_obj.name)
+                    c_name = (getattr(c_obj, "display_name", None)
+                              or humanize_pascal_case(c_obj.name))
                 else:
                     c_name = "Unknown Process"
                 details.append(f"{i+1}. {c_name}")
 
-                params = comp.get('params', {})
-                if params:
-                    for k, v in params.items():
-                        details.append(f"   - {k}: {v}")
-
-        # Space regime diagnostics
-        abs_max = output_data.get(SimulationResultKeys.DIAG_ABS_MAX_CHANGE)
-        dep_cells = output_data.get(SimulationResultKeys.DIAG_DEPOSITION_CELLS)
-        if abs_max is not None and dep_cells is not None:
-            ero_cells = output_data.get(SimulationResultKeys.DIAG_EROSION_CELLS, 0)
-            max_dep = output_data.get(SimulationResultKeys.DIAG_MAX_DEPOSITION, 0.0)
-            max_ero = output_data.get(SimulationResultKeys.DIAG_MAX_EROSION, 0.0)
-            net = output_data.get(SimulationResultKeys.DIAG_NET_CHANGE, 0.0)
-            regime = output_data.get(SimulationResultKeys.DIAG_REGIME_LABEL, "")
-
-            details.append("\n--- SPACE REGIME DIAGNOSTIC ---")
-            details.append(f"Absolute max elevation change: {abs_max:.4f} m")
-            details.append(f"Deposition cells: {dep_cells}")
-            details.append(f"Erosion cells: {ero_cells}")
-            details.append(f"Max deposition: {max_dep:.4f} m")
-            details.append(f"Max erosion: {max_ero:.4f} m")
-            details.append(f"Net sediment change: {net:.4f} m")
-            if regime:
-                details.append(regime)
-            details.append("--------------------------------")
+                # Landlab's own parameter names, so a run can be repeated
+                # exactly (in Landlab directly, too).
+                for k, v in (comp.get('params') or {}).items():
+                    details.append(f"   - {k}: {v}")
 
         return "\n".join(details)
+
+    @staticmethod
+    def _results_lines(output_data: dict) -> list:
+        """Headline results in plain words (same numbers as the results
+        banner): volumes moved, extremes, and how much of the area changed."""
+        summary = output_data.get(SimulationResultKeys.SUMMARY)
+        if not summary:
+            return []
+        c = SimulationDetailsConsts
+        lines = [c.HEADER_RESULTS]
+        if summary.get("uplift_removed"):
+            lines.append(c.NOTE_UPLIFT_REMOVED)
+        lines.append(c.LBL_ERODED.format(summary.get("eroded_volume_m3", 0.0)))
+        lines.append(c.LBL_DEPOSITED.format(summary.get("deposited_volume_m3", 0.0)))
+        lines.append(c.LBL_WASHED_OUT.format(summary.get("net_loss_m3", 0.0)))
+        lines.append(c.LBL_MAX_LOWERING.format(summary.get("max_lowering_m", 0.0)))
+        lines.append(c.LBL_MAX_RAISING.format(summary.get("max_raising_m", 0.0)))
+        lines.append(c.LBL_AREA_SPLIT.format(
+            summary.get("pct_eroding", 0.0), summary.get("pct_stable", 0.0),
+            summary.get("stable_threshold_m", 0.0), summary.get("pct_depositing", 0.0)))
+        return lines
+
+    @staticmethod
+    def _condense_log(log_messages: list) -> list:
+        """The progress log without one line per time step: the run of
+        "Step n/N" lines becomes a single line with when stepping started
+        and ended. Every other message is kept."""
+        out, first, last, total, at = [], None, None, None, None
+        for line in log_messages:
+            m = _STEP_LINE.match(line)
+            if m:
+                if first is None:
+                    first, at = m.group(1), len(out)
+                    out.append(None)  # placeholder, filled in below
+                last, total = m.group(1), m.group(2)
+                continue
+            out.append(line)
+        if at is not None:
+            out[at] = SimulationDetailsConsts.LOG_STEPS.format(first=first, last=last, total=total)
+        return out
 
     @staticmethod
     def _feature_tracking_lines(sim_params: dict, output_data: dict) -> list:
@@ -128,37 +180,35 @@ class SimulationLogger:
             # was flushed, leaving a 0-byte "blank" file on Windows while
             # working fine on Mac.
             with open(log_path, "w", encoding="utf-8") as f:
-                # 1. Parameters
+                c = SimulationDetailsConsts
+                # 1. Settings used
                 f.write(SimulationLogger.get_formatted_details(sim_params, output_data))
-                f.write("\n\n")
-                
-                # 2. Performance Stats
-                f.write("=== Performance Statistics ===\n")
-                
+                f.write("\n")
+
+                # 2. Headline results
+                results = SimulationLogger._results_lines(output_data)
+                if results:
+                    f.write("\n".join(results) + "\n")
+
+                # 3. Run time and memory
+                f.write(c.HEADER_PERFORMANCE + "\n")
                 total_time_ms = stat_data.get(SimulationStatsKeys.TOTAL_TIME, 0)
                 total_time_str = str(datetime.timedelta(milliseconds=total_time_ms)).split('.')[0]
-                f.write(f"Total Time: {total_time_str}\n")
-                
+                f.write(c.LBL_TOTAL_TIME.format(total_time_str) + "\n")
                 start_time = stat_data.get(SimulationStatsKeys.START_TIME)
-                f.write(f"Start Time: {start_time}\n")
-                # Same rule as the Run Details dialog: start + run time.
                 if isinstance(start_time, datetime.datetime):
-                    f.write(f"End Time: {start_time + datetime.timedelta(milliseconds=total_time_ms)}\n")
-                f.write(f"Peak RAM: {stat_data.get(SimulationStatsKeys.PEAK_RAM, 0):.1f} MB\n")
-                f.write(f"Final RAM: {stat_data.get(SimulationStatsKeys.FINAL_RAM, 0):.1f} MB\n")
-                
-                ram_readings = stat_data.get(SimulationStatsKeys.RAM_READINGS, [])
-                if ram_readings:
-                    avg = sum(ram_readings) / len(ram_readings)
-                    f.write(f"Average RAM: {avg:.1f} MB\n")
-                f.write("\n")
-                
-                # 3. Raw Logs
-                f.write("=== Execution Log ===\n")
+                    # Same rule as the Run Details dialog: end = start + run time.
+                    end_time = start_time + datetime.timedelta(milliseconds=total_time_ms)
+                    f.write(c.LBL_STARTED.format(start_time.strftime("%Y-%m-%d %H:%M:%S")) + "\n")
+                    f.write(c.LBL_FINISHED.format(end_time.strftime("%Y-%m-%d %H:%M:%S")) + "\n")
+                f.write(c.LBL_PEAK_RAM.format(stat_data.get(SimulationStatsKeys.PEAK_RAM, 0)) + "\n")
+
+                # 4. Progress log (one line for all the time steps)
+                f.write(c.HEADER_LOG + "\n")
                 if log_messages:
-                    f.write("\n".join(log_messages))
+                    f.write("\n".join(SimulationLogger._condense_log(log_messages)) + "\n")
                 else:
-                    f.write("No logs available.")
+                    f.write("No logs available.\n")
                     
             logger.info(f"Log file saved to: {log_path}")
             return True

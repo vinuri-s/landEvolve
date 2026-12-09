@@ -19,7 +19,6 @@ from app.engine.io import (
     plot_difference,
     plot_erosion_deposition_mask,
     plot_erosion_and_deposition_separately,
-    symmetric_limit,
     DIFF_SUBTITLE,
     DIFF_SUBTITLE_WITH_UPLIFT,
     GEOMORPHIC_SUBTITLE,
@@ -408,6 +407,31 @@ class SimulationRunner:
         timeline_times = [0.0]
         snapshot_every = max(1, -(-steps // MAX_TIMELINE_FRAMES))
 
+        # Every time step is also saved as two GeoTIFFs, written straight to
+        # disk so they cost no memory (about 30 ms each): the elevation, and
+        # the change since the start (tectonic uplift removed when it ran,
+        # like the erosion/deposition maps). Unlike the timelines above these
+        # are never thinned out, so every step can be analysed in a GIS.
+        self.log(19, "Saving a DEM and change GeoTIFF for every time step...")
+        dem_snapshots_dir = self.output_dir / "dem_snapshots"
+        diff_snapshots_dir = self.output_dir / "difference_snapshots"
+        dem_snapshots_dir.mkdir(exist_ok=True)
+        diff_snapshots_dir.mkdir(exist_ok=True)
+        n_pad = len(str(steps))
+
+        def write_step_snapshot(index, year):
+            z = grid.at_node["topographic__elevation"].copy()
+            z[self._nodata_mask] = np.nan
+            change = z - initial
+            upl = getattr(grid, "_cumulative_uplift", None)
+            if upl is not None:
+                change = change - upl
+            name = f"{str(index).zfill(n_pad)}_t{_year_label(year)}.tif"
+            save_geotiff(str(dem_snapshots_dir / f"dem_{name}"), z, ref_tif)
+            save_geotiff(str(diff_snapshots_dir / f"diff_{name}"), change, ref_tif)
+
+        write_step_snapshot(0, 0.0)
+
         for i, step_dt in enumerate(step_dts):
 
             # Land exactly on total_time at the end (no float drift).
@@ -422,6 +446,8 @@ class SimulationRunner:
                     grid.at_node["topographic__elevation"],
                     getattr(grid, "_cumulative_uplift", None),
                 )
+
+            write_step_snapshot(i + 1, t)
 
             if (i + 1) % snapshot_every == 0 or i == steps - 1:
                 timeline_snapshots.append(
@@ -477,7 +503,7 @@ class SimulationRunner:
             hillshade_elev=final, reference_tif=ref_tif, cell_size=cell_size)
         summary = self._headline_summary(signal_diff, class_info, grid, total_time,
                                          uplift_removed=cumulative_uplift is not None)
-        self.log(88, "Plotting erosion and deposition side by side...")
+        self.log(88, "Plotting separate erosion and deposition maps...")
         separate_change_plot = plot_erosion_and_deposition_separately(
             signal_diff, grid.shape, str(self.output_dir / "erosion_deposition_separate.png"),
             hillshade_elev=final, cell_size=cell_size,
@@ -539,66 +565,6 @@ class SimulationRunner:
         if terrain_timeline_result is False:
             terrain_timeline_html = None
 
-        # Static PNG snapshot of each captured timestep, DEM and difference
-        # map in their own folders (same snapshots/cadence as the two
-        # interactive timelines above, just as individual images for offline
-        # viewing/sharing rather than a scrubbable HTML player). A shared
-        # vmin/vmax per folder (computed once, like the interactive
-        # timelines) keeps colors comparable frame-to-frame.
-        self.log(90, "Saving DEM and difference-map PNG snapshots...")
-        dem_snapshots_dir = self.output_dir / "dem_snapshots"
-        diff_snapshots_dir = self.output_dir / "difference_snapshots"
-        dem_snapshots_dir.mkdir(exist_ok=True)
-        diff_snapshots_dir.mkdir(exist_ok=True)
-
-        # Min/max is associative, so it needs no concatenation. The 99th-
-        # percentile scale is computed from a bounded random sample of each
-        # snapshot instead of concatenating every snapshot at full
-        # resolution -- on a large grid with many captured steps (e.g. a few
-        # million cells x 100+ steps) that concatenation produced a
-        # multi-gigabyte array and np.nanpercentile's internal sort on it
-        # could run for minutes and exhaust memory, getting the whole process
-        # killed by the OS. Same class of blowup the interactive timelines
-        # above avoid by downsampling before computing their own scale.
-        dem_vmin = min(
-            (float(np.nanmin(s)) for s in terrain_snapshots if np.isfinite(s).any()),
-            default=0.0,
-        )
-        dem_vmax = max(
-            (float(np.nanmax(s)) for s in terrain_snapshots if np.isfinite(s).any()),
-            default=1.0,
-        )
-        if dem_vmax <= dem_vmin:
-            dem_vmax = dem_vmin + 1.0
-
-        _scale_rng = np.random.default_rng(0)
-
-        def _sample_finite(arr, n=20000):
-            flat = np.asarray(arr, dtype=float).ravel()
-            flat = flat[np.isfinite(flat)]
-            if flat.size > n:
-                flat = flat[_scale_rng.choice(flat.size, n, replace=False)]
-            return flat
-
-        diff_sample = (np.concatenate([_sample_finite(s) for s in sediment_snapshots])
-                       if sediment_snapshots else np.array([]))
-        diff_scale = symmetric_limit(diff_sample)
-
-        n_pad = len(str(max(len(timeline_times) - 1, 0)))
-        for i, t in enumerate(timeline_times):
-            idx = str(i).zfill(n_pad)
-            plot_topography(
-                terrain_snapshots[i], grid.shape, f"Terrain at Year {t:.0f}",
-                str(dem_snapshots_dir / f"dem_{idx}_t{t:.0f}.png"),
-                vmin=dem_vmin, vmax=dem_vmax, cell_size=cell_size,
-            )
-            plot_difference(
-                sediment_snapshots[i], grid.shape, f"Change After {t:.0f} Years",
-                str(diff_snapshots_dir / f"diff_{idx}_t{t:.0f}.png"),
-                vmin=-diff_scale, vmax=diff_scale,
-                hillshade_elev=terrain_snapshots[i], cell_size=cell_size,
-            )
-
         # ---- Scientific / geomorphic analysis plots ----
         self.log(92, "Generating analysis plots...")
         cell_area = float(grid.dx) * float(grid.dy)
@@ -652,7 +618,7 @@ class SimulationRunner:
         # Use the uplift-corrected signal here too (like every other diagnostic
         # above) -- otherwise uniform tectonic uplift reads as near-universal
         # "deposition" and swamps the actual erosion/deposition regime.
-        diag = diagnose_space_regime(signal_diff)
+        diagnose_space_regime(signal_diff)  # logs the erosion/deposition regime
 
         tracker_csv = None
         tracker_plot = None
@@ -703,18 +669,46 @@ class SimulationRunner:
             "summary": summary,
             "diff_max": max_diff,
             "grid_size": f"{grid.shape[0]} × {grid.shape[1]}",
-            "diag_abs_max_change": diag["abs_max_change"],
-            "diag_deposition_cells": diag["deposition_cells"],
-            "diag_erosion_cells": diag["erosion_cells"],
-            "diag_max_deposition": diag["max_deposition"],
-            "diag_max_erosion": diag["max_erosion"],
-            "diag_net_change": diag["net_change"],
-            "diag_regime_label": diag["regime_label"],
+            "cell_size": cell_size,
+            "crs": _describe_crs(rm.crs),
+            "was_reprojected": bool(rm.was_reprojected),
+            "time_steps": steps,
+            "software": _software_versions(),
             "tracker_csv": tracker_csv,
             "tracker_plot": tracker_plot,
             "tracker_first_effect": tracker_first_effect,
             "tracker_timeline_html": tracker_timeline_html,
         }
+
+
+def _year_label(year):
+    """Year for a snapshot file name: 30 -> "30", 2.5 -> "2.5" (never
+    "1e+06" or a float tail like 30.000000001)."""
+    text = f"{year:.3f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def _describe_crs(crs):
+    """Short coordinate-system label for the run details, e.g.
+    "EPSG:2193 (NZGD2000 / New Zealand Transverse Mercator 2000)"."""
+    if not crs:
+        return "Unknown"
+    name = None
+    try:
+        import pyproj
+        name = pyproj.CRS.from_user_input(crs.to_wkt()).name
+    except Exception:
+        pass
+    epsg = crs.to_epsg()
+    code = f"EPSG:{epsg}" if epsg else "Custom"
+    return f"{code} ({name})" if name else code
+
+
+def _software_versions():
+    """Versions that affect the results, for reproducing a run."""
+    import platform
+    import landlab
+    return f"Landlab {landlab.__version__}, NumPy {np.__version__}, Python {platform.python_version()}"
 
 
 def run_simulation(sim_params, progress_callback=None):
