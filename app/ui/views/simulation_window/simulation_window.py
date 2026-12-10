@@ -497,7 +497,8 @@ class SimulationWindow(QMainWindow):
         # Hide the feature shapefile uploader initially
         self._toggle_feature_tracking(False)
 
-        self.show_dem_boundary_checkbox.setChecked(False)
+        # On by default: the outline shows at once which area will be modelled.
+        self.show_dem_boundary_checkbox.setChecked(True)
         self.map_widget.show_placeholder(
             "No DEM selected yet",
             "Browse for a GeoTIFF (.tif) above and its location will preview here."

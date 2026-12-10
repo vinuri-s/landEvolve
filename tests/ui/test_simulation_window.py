@@ -344,3 +344,7 @@ def test_no_question_when_the_mode_fits(window, monkeypatch):
     checked(window, 0.95)
     monkeypatch.setattr(QMessageBox, "exec", lambda self: pytest.fail("should not ask"))
     assert window._confirm_drainage_mode()
+
+
+def test_dem_boundary_is_shown_by_default(window):
+    assert window.show_dem_boundary_checkbox.isChecked()

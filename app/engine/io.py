@@ -35,7 +35,7 @@ def range_note(limit, auto=True, area="map", log=False):
         note = (f"Colour scale ±{limit:.2f} m (set by you). "
                 "Places that changed more show in the darkest colour.")
     if log:
-        note += ("\nLogarithmic: colours near zero are stretched so small changes show; "
+        note += ("\nLogarithmic: within that range, colours near zero are stretched so small changes show; "
                  "read the values from the colour bar.")
     return note
 
