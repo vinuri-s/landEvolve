@@ -47,8 +47,8 @@ def set_open_boundaries(grid, nodata_mask):
     perimeter and any valid cell bordering NoData -- is a fixed-height drain
     that water and sediment can leave through; NoData cells are closed.
 
-    Use for areas that drain in several directions (a whole volcano or
-    mountain, a coastal strip). Edge cells keep their starting height, so
+    Use for any area that isn't one clipped catchment (a square cut-out, a
+    hillside, a whole volcano or mountain, a coastal strip). Edge cells keep their starting height, so
     change right at the border is artificial; include a margin of lower
     ground around the feature of interest."""
     shape = grid.shape
@@ -71,19 +71,15 @@ def set_open_boundaries(grid, nodata_mask):
 
 
 def _select_pour_point(grid, z, nodata_value=-9999.0):
-    """Pick the catchment outlet when several edge cells tie for the lowest
-    elevation, so ``set_watershed_boundary_condition`` can't choose one.
+    """The catchment's outlet: its **pour point**, the edge cell that the
+    largest drainage area flows to -- where the main river leaves.
 
-    Rather than guess (which can place the outlet on a hydrologically wrong
-    cell and distort the whole drainage network), this finds the physically
-    correct outlet — the **pour point**, i.e. the edge cell the largest
-    drainage area flows to. It opens the whole perimeter, routes flow with
-    depression rerouting (so pits don't truncate the network on unfilled DEMs),
-    and returns the open edge node with the maximum drainage area.
-
-    Returns the chosen node id (int). The grid's boundary status is left in the
-    temporary all-perimeter-open state; the caller is expected to immediately
-    set the real watershed boundary via ``set_watershed_boundary_condition_outlet_id``.
+    More reliable than Landlab's own choice (the lowest cell next to the
+    edge), which can land a few cells off the river on a noisy edge, a flat
+    valley floor or a lake shore, and gives up when two cells tie. Flow is
+    routed with depressions filled and every edge of the data open, on a
+    scratch copy of the grid, so the model grid's fields and boundary status
+    are left untouched.
 
     Depression rerouting (`reaccumulate_flow=True`) recurses through
     Landlab's Braun & Willett stack-building algorithm with no depth guard,
@@ -93,22 +89,19 @@ def _select_pour_point(grid, z, nodata_value=-9999.0):
     native stack on the simulation's background thread, see
     ``app/ui/workers.py``).
     """
+    from landlab import RasterModelGrid
     from landlab.components import FlowAccumulator, LakeMapperBarnes
 
+    z = np.asarray(z, dtype=float)
     nodata = (z == nodata_value)
+    scratch = RasterModelGrid(grid.shape, xy_spacing=(grid.dx, grid.dy))
+    scratch.add_field("topographic__elevation", z.copy(), at="node")
+    scratch.add_zeros("_pourpoint_fill__surface", at="node")
+    set_open_boundaries(scratch, nodata)
 
-    # Temporary boundary conditions: every edge cell open, NoData closed,
-    # everything else interior — so flow can reach and exit at any edge.
-    grid.status_at_node[:] = grid.BC_NODE_IS_CORE
-    grid.status_at_node[grid.perimeter_nodes] = grid.BC_NODE_IS_FIXED_VALUE
-    grid.status_at_node[nodata] = grid.BC_NODE_IS_CLOSED
-
-    if "_pourpoint_fill__surface" not in grid.at_node:
-        grid.add_zeros("_pourpoint_fill__surface", at="node")
-
-    FlowAccumulator(grid, flow_director="FlowDirectorD8").run_one_step()
+    FlowAccumulator(scratch, flow_director="FlowDirectorD8").run_one_step()
     LakeMapperBarnes(
-        grid,
+        scratch,
         method="D8",
         surface="topographic__elevation",
         fill_surface="_pourpoint_fill__surface",
@@ -118,14 +111,12 @@ def _select_pour_point(grid, z, nodata_value=-9999.0):
         ignore_overfill=True,
     ).run_one_step()
 
-    da = grid.at_node["drainage_area"]
-    edge = grid.perimeter_nodes
-    valid = edge[z[edge] != nodata_value]
+    da = scratch.at_node["drainage_area"]
+    valid = np.flatnonzero(scratch.status_at_node == scratch.BC_NODE_IS_FIXED_VALUE)
     if valid.size == 0:
         # No valid edge cell (degenerate): fall back to the lowest real node.
         allnodes = np.where(~nodata)[0]
         return int(allnodes[np.argmin(z[allnodes])])
-    # Pour point: the open edge cell the most upstream area drains to.
     return int(valid[np.argmax(da[valid])])
 
 
@@ -182,31 +173,18 @@ class SimulationRunner:
         }
 
     def _set_catchment_boundary(self, grid, z):
-        """Catchment mode: close every edge except the single outlet (the
-        lowest edge cell, or the pour point when several tie)."""
-        try:
-            grid.set_watershed_boundary_condition(
-                z,
-                nodata_value=-9999.0,
-                return_outlet_id=True,
-                remove_disconnected=True,  # drop catchment cells isolated by clipping
-            )
-        except ValueError as exc:
-            # Landlab refuses to choose when several edge cells tie for the lowest
-            # elevation (a wide/flat outlet, or a tile that isn't cleanly one
-            # single-outlet catchment). Best practice is to fix the input DEM, but
-            # so a run never just crashes we fall back to the physically correct
-            # outlet — the pour point (edge cell with the largest drainage area).
-            if "outlet" not in str(exc).lower():
-                raise
-            self.log(8, "Multiple edge cells tie for the lowest elevation; "
-                        "selecting the pour point (largest drainage area) as the outlet.")
-            outlet_id = _select_pour_point(grid, z, nodata_value=-9999.0)
-            grid.set_watershed_boundary_condition_outlet_id(
-                outlet_id, z, nodata_value=-9999.0,
-            )
-            self.log(10, f"Outlet set to node {outlet_id} (pour point). "
-                        "For best accuracy, clip the DEM to a single-outlet catchment.")
+        """Catchment mode: close every edge except the single outlet, placed
+        at the pour point (where the main river leaves; see
+        _select_pour_point)."""
+        outlet_id = _select_pour_point(grid, z, nodata_value=-9999.0)
+        grid.set_watershed_boundary_condition_outlet_id(outlet_id, z, nodata_value=-9999.0)
+        # Drop data cells cut off from the catchment by the clipping.
+        grid.set_open_nodes_disconnected_from_watershed_to_closed(
+            z, outlet_id=np.array([outlet_id]), nodata_value=-9999.0)
+        row, col = divmod(outlet_id, grid.shape[1])
+        self.log(8, f"Water and sediment leave through one outlet, where the main river "
+                    f"leaves (row {grid.shape[0] - 1 - row}, column {col}; "
+                    f"{z[outlet_id]:.1f} m).")
 
     def _name(self, comp):
         return getattr(comp, "name", None) or getattr(comp, "__name__", None)
@@ -269,11 +247,11 @@ class SimulationRunner:
         # mask is re-applied to NaN for plotting after the run.
         z[self._nodata_mask] = -9999.0
         if self.params.get(SimulationParamKeys.BOUNDARY_MODE) == BoundaryModes.OPEN:
-            # Whole mountains, volcanoes and other areas that drain in several
-            # directions have no single outlet; forcing one would pond water
+            # Square cut-outs, hillsides, mountains and other areas that drain
+            # in several directions have no single outlet; forcing one would pond water
             # against closed edges. Here every edge lets water and sediment out.
             set_open_boundaries(grid, self._nodata_mask)
-            self.log(8, "Water and sediment can leave through every edge of the map (whole mountain mode).")
+            self.log(8, "Water and sediment can leave through every edge of the map ('Every edge' mode).")
         else:
             self._set_catchment_boundary(grid, z)
 

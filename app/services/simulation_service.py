@@ -223,6 +223,20 @@ class SimulationService:
             return None
         return float(valid_mask.sum() * res_x * res_y * to_m * to_m / 1e6)
 
+    def check_single_outlet(self, tiff_path):
+        """How much of the DEM drains to one outlet, so the setup screen can
+        say whether "One outlet" fits it (see engine/drainage_check.py).
+        Returns the check's dict, or None if the DEM couldn't be checked.
+        Slow-ish (a few seconds): call it off the UI thread."""
+        if not tiff_path or not os.path.exists(tiff_path):
+            return None
+        try:
+            from app.engine.drainage_check import check_single_outlet
+            return check_single_outlet(tiff_path)
+        except Exception as e:
+            logger.error(f"Drainage check failed for {tiff_path}: {e}")
+            return None
+
     def get_geotiff_info(self, tiff_path):
         """
         Reads summary metadata + elevation statistics from a DEM GeoTIFF so the

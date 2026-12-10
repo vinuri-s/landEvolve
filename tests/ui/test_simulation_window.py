@@ -247,3 +247,100 @@ def test_quitting_with_a_run_going_can_be_cancelled(window, fake_runs, monkeypat
     window.close()
     assert asked and window.isVisible()
     window.tabs.currentWidget().finish()
+
+
+# --- Does "Water Leaves Through" fit the DEM? ----------------------------
+
+def checked(window, share, holes=0, inflows=0):
+    """Pretend the background drainage check finished for the current DEM."""
+    window.input_tiff_path = "C:/data/area.tif"
+    window._on_drainage_checked(window.input_tiff_path, {
+        "share": share, "fits_one_outlet": share >= 0.75, "interior_holes": holes,
+        "exits": [{"lon": 171.8, "lat": -43.2, "share": share},
+                  {"lon": 171.9, "lat": -43.3, "share": 0.1}],
+        "inflows": [{"lon": 171.7, "lat": -43.1, "depth_m": 120.0}] * inflows})
+
+
+@pytest.fixture
+def markers(window, monkeypatch):
+    """The drainage markers last sent to the map."""
+    sent = {}
+    monkeypatch.setattr(window.map_widget, "set_markers",
+                        lambda m, fit=None: sent.update(markers=m, fit=fit))
+    return sent
+
+
+def test_a_catchment_gets_one_outlet_automatically(window, markers):
+    window.drainage_combo.setCurrentIndex(1)
+    checked(window, 0.98)
+    assert window.drainage_combo.currentData() is False
+    text = window.drainage_hint.text()
+    assert "Set automatically: 98% of this area drains to one outlet" in text
+    assert "marked on the map" in text
+    assert [m["kind"] for m in markers["markers"]] == ["outlet"]
+    assert markers["markers"][0]["label"] == "Water leaves here (98%)"
+
+
+def test_a_cone_gets_every_edge_automatically_with_its_exits(window, markers):
+    checked(window, 0.22, holes=2)
+    assert window.drainage_combo.currentData() is True
+    text = window.drainage_hint.text()
+    assert "Set automatically: water leaves this area in many places" in text
+    assert "2 NoData gap(s)" in text
+    assert [m["kind"] for m in markers["markers"]] == ["exit", "exit"]
+
+
+def test_switching_a_cone_to_one_outlet_warns_and_the_link_switches_back(window, markers):
+    checked(window, 0.22)
+    window.drainage_combo.setCurrentIndex(0)
+    text = window.drainage_hint.text()
+    assert "Only 22%" in text and "Every edge" in text
+    assert [m["kind"] for m in markers["markers"]] == ["outlet"]
+    window.drainage_hint.linkActivated.emit("open")
+    assert window.drainage_combo.currentData() is True
+    assert "Set automatically" in window.drainage_hint.text()
+
+
+def test_rivers_flowing_in_are_warned_about_and_marked(window, markers):
+    checked(window, 0.6, inflows=2)
+    text = window.drainage_hint.text()
+    assert "2 river(s) or stream(s) flow into this area from outside" in text
+    assert "on the map" in text
+    assert [m["kind"] for m in markers["markers"]].count("inflow") == 2
+
+
+def test_drainage_hint_hidden_when_the_check_fails(window):
+    window.input_tiff_path = "C:/data/area.tif"
+    window._on_drainage_checked(window.input_tiff_path, None)
+    assert not window.input_form.isRowVisible(window.drainage_hint)
+
+
+def test_a_late_result_for_an_old_dem_is_ignored(window):
+    window.input_tiff_path = "C:/data/new.tif"
+    window._on_drainage_checked("C:/data/old.tif", {"share": 0.1, "fits_one_outlet": False,
+                                                    "interior_holes": 0})
+    assert window._drainage is None
+
+
+def choose(monkeypatch, label):
+    """Makes the drainage question answer itself by pressing `label`."""
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: 0)
+    monkeypatch.setattr(QMessageBox, "clickedButton",
+                        lambda self: next(b for b in self.buttons() if label in b.text()))
+
+
+def test_running_one_outlet_on_a_cone_asks_first(window, monkeypatch):
+    checked(window, 0.22)
+    window.drainage_combo.setCurrentIndex(0)  # the user overrides the automatic choice
+    choose(monkeypatch, "Cancel")
+    assert not window._confirm_drainage_mode()
+    choose(monkeypatch, "Run with")
+    assert window._confirm_drainage_mode() and window.drainage_combo.currentData() is False
+    choose(monkeypatch, "and Run")
+    assert window._confirm_drainage_mode() and window.drainage_combo.currentData() is True
+
+
+def test_no_question_when_the_mode_fits(window, monkeypatch):
+    checked(window, 0.95)
+    monkeypatch.setattr(QMessageBox, "exec", lambda self: pytest.fail("should not ask"))
+    assert window._confirm_drainage_mode()

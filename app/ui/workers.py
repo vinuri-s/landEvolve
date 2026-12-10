@@ -57,6 +57,10 @@ class TaskWorker(QThread):
 
     def __init__(self, fn, *args, **kwargs):
         super().__init__()
+        # Same generous native stack as SimulationWorker: tasks such as the
+        # DEM drainage check use Landlab's depression rerouting, which
+        # recurses deeply (see SimulationWorker for the full story).
+        self.setStackSize(128 * 1024 * 1024)
         self._fn, self._args, self._kwargs = fn, args, kwargs
 
     def run(self):

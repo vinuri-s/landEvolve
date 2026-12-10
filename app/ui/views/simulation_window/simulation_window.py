@@ -5,7 +5,7 @@ from PyQt6.QtWebEngineWidgets import QWebEngineView
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMainWindow, QMessageBox, QPushButton, QSplitter, QTabBar, QTableWidget,
-    QTabWidget,
+    QTabWidget, QSizePolicy,
     QVBoxLayout, QWidget,
 )
 from app.controllers.simulation_controller import SimulationController
@@ -21,6 +21,7 @@ from app.ui.widgets.component_table import ComponentTableManager
 from app.ui.widgets.file_browse_field import FileBrowseField
 from app.ui.widgets.info_icon import make_info_icon, make_label_with_info
 from app.ui.window_manager import WindowManager
+from app.ui.workers import TaskWorker
 from app.ui.validators.simulation_validator import SimulationValidator
 from app.core.constants import (
     ComponentDataKeys, SimulationDefaults, SimulationParamKeys, SimulationValidatorConsts, SimulationWindowConsts,
@@ -28,6 +29,12 @@ from app.core.constants import (
 from app.core.config import Config
 
 logger = LogManager.get_logger("ui")
+
+# Amber that reads on both the dark and light themes, for the drainage warning.
+DRAINAGE_WARNING_COLOR = "#e0a030"
+# Light blue for the hint's "switch mode" links (the default link blue is
+# unreadable on the dark theme).
+DRAINAGE_LINK_COLOR = "#6cb4ff"
 
 
 def _new_form_layout(parent):
@@ -59,6 +66,15 @@ class SimulationWindow(QMainWindow):
         self.component_controller = ComponentController()
         # Absolute path to the GeoTIFF DEM the user browsed for (None until chosen).
         self.input_tiff_path = None
+        # Quick check of how the DEM drains, to say whether the chosen
+        # "Water Leaves Through" mode fits it: None until a result is in.
+        self._drainage = None
+        self._drainage_checking = False
+        self._drainage_workers = []
+        # The DEM's extent on the map (south/west/north/east), for fitting
+        # the map to it when the drainage markers are first shown.
+        self._dem_bounds = None
+        self._drainage_markers_fitted = False
         # Runs whose tab was closed while they were still going: kept alive
         # (dropping them would destroy a running QThread and crash the app)
         # until they finish, then released.
@@ -168,8 +184,8 @@ class SimulationWindow(QMainWindow):
             self.time_step_edit,
         )
 
-        # Boundary mode: a catchment drains through one outlet; a whole
-        # mountain or volcano drains off every side, so needs open edges.
+        # Boundary mode: a clipped catchment drains through one outlet; any
+        # other area (a square cut-out, a hillside, a mountain) needs open edges.
         self.drainage_combo = QComboBox()
         self.drainage_combo.addItem(SimulationWindowConsts.DRAINAGE_ONE_OUTLET, False)
         self.drainage_combo.addItem(SimulationWindowConsts.DRAINAGE_EVERY_EDGE, True)
@@ -177,17 +193,32 @@ class SimulationWindow(QMainWindow):
             make_label_with_info(
                 "Water Leaves Through:",
                 "Where can water and sediment flow out of your area?\n\n"
-                "One outlet: pick this when your DEM is a valley, basin or "
-                "catchment. Everything drains to a single exit point, the lowest "
-                "spot on the edge, like a river leaving its valley.\n\n"
-                "Every edge: pick this when your DEM shows a whole mountain or "
-                "volcano. Water runs off all sides, so it can leave anywhere "
-                "around the edge of the map.\n\n"
-                "Tip: with 'Every edge', the map edges don't erode, so leave some "
-                "lower ground around the mountain."
+                "One outlet: pick this only when your DEM is a single catchment "
+                "cut out along its ridges (NoData outside it). All of its water "
+                "leaves through one exit point, like a river leaving its valley.\n\n"
+                "Every edge: pick this for any other area, such as a square or "
+                "rectangle cut out of a larger landscape, a hillside, a river "
+                "terrace or a whole mountain. Water can leave anywhere around the "
+                "edge of the map, wherever it would naturally flow.\n\n"
+                "Not sure? Load your DEM: the line under this setting says which "
+                "option fits it.\n\n"
+                "Tip: with 'Every edge', the map edges keep their starting height, "
+                "so leave a margin around the area you care about."
             ),
             self.drainage_combo,
         )
+        self.drainage_hint = QLabel()
+        self.drainage_hint.setWordWrap(True)
+        self.drainage_hint.setTextFormat(Qt.TextFormat.RichText)
+        self.drainage_hint.setStyleSheet("font-size: 11px;")
+        # Use the form's full width: a word-wrapped label otherwise settles
+        # on a narrow column.
+        self.drainage_hint.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        self.drainage_hint.setMinimumWidth(320)
+        self.drainage_hint.linkActivated.connect(self._on_drainage_hint_link)
+        mark_secondary_text(self.drainage_hint)
+        self.input_form.addRow("", self.drainage_hint)
+        self.input_form.setRowVisible(self.drainage_hint, False)
 
         # The checkbox gets its own full-width row, followed by an info icon.
         self.track_feature_checkbox = QCheckBox("Track Interested Landscape Feature")
@@ -329,6 +360,8 @@ class SimulationWindow(QMainWindow):
                 return
             for view in running:
                 view.stop_now()
+        for worker in self._drainage_workers:
+            worker.wait()  # a few seconds at most; never destroy a running thread
         WindowManager.save_window_state(self)
         self.component_controller.close()
         super().closeEvent(event)
@@ -338,6 +371,7 @@ class SimulationWindow(QMainWindow):
         self.input_dem_field.browse_requested.connect(self._on_browse_input_dem)
         self.output_folder_field.browse_requested.connect(self._on_browse_output_folder)
         self.run_simulation_btn.clicked.connect(self.on_run_simulation_clicked)
+        self.drainage_combo.currentIndexChanged.connect(self._update_drainage_hint)
         self.show_dem_boundary_checkbox.toggled.connect(self._on_toggle_dem_boundary)
         self.web_view.loadFinished.connect(self._on_map_load_finished)
 
@@ -347,6 +381,8 @@ class SimulationWindow(QMainWindow):
     def on_run_simulation_clicked(self):
         if not self.table_manager.get_components():
             QMessageBox.warning(self, "No Processes Selected", "Please add at least one earth surface process before running the simulation.")
+            return
+        if not self._confirm_drainage_mode():
             return
         
         sim_params = self.collect_simulation_params()
@@ -431,6 +467,8 @@ class SimulationWindow(QMainWindow):
     def _on_map_load_finished(self, ok):
         """Re-applies overlays once the asynchronous MapLibre HTML has fully initialized."""
         if ok:
+            self._drainage_markers_fitted = False
+            self._show_drainage_markers()
             if self.input_tiff_path and self.show_dem_boundary_checkbox.isChecked():
                 self._on_toggle_dem_boundary(True)
 
@@ -557,6 +595,7 @@ class SimulationWindow(QMainWindow):
 
         # Populate the resolution/details panel straight away (no map needed).
         self._show_dem_info(self.input_tiff_path)
+        self._start_drainage_check(self.input_tiff_path)
 
         # Centre the map on the DEM's footprint. Overlays (boundary) are applied
         # in _on_map_load_finished once the fresh map HTML has initialised.
@@ -570,6 +609,7 @@ class SimulationWindow(QMainWindow):
                 )
                 self._append_dem_note(SimulationWindowConsts.DEM_LOCATION_UNKNOWN)
                 return
+            self._dem_bounds = bounds
             center_lat = (bounds["south"] + bounds["north"]) / 2
             center_lon = (bounds["west"] + bounds["east"]) / 2
             self.map_widget.load_map(center_lat, center_lon)
@@ -580,6 +620,127 @@ class SimulationWindow(QMainWindow):
                 "Make sure the file is a valid GeoTIFF, then try selecting it again.",
                 is_error=True
             )
+
+    # ------------------------------------------------------------------
+    # Does the "Water Leaves Through" mode fit this DEM?
+    # ------------------------------------------------------------------
+
+    def _start_drainage_check(self, tiff_path):
+        """Works out, in the background, how much of the DEM drains to a
+        single outlet; the hint under the mode updates when it's done."""
+        self._drainage = None
+        self._drainage_checking = True
+        self._dem_bounds = None
+        self._drainage_markers_fitted = False
+        self._update_drainage_hint()
+        self._drainage_workers = [w for w in self._drainage_workers if w.isRunning()]
+        worker = TaskWorker(self.controller.check_single_outlet, tiff_path)
+        worker.done.connect(lambda result, p=tiff_path: self._on_drainage_checked(p, result))
+        worker.failed.connect(lambda _err, p=tiff_path: self._on_drainage_checked(p, None))
+        self._drainage_workers.append(worker)
+        worker.start()
+
+    def _on_drainage_checked(self, tiff_path, result):
+        if tiff_path != self.input_tiff_path:
+            return  # the user has picked another DEM since
+        self._drainage_checking = False
+        self._drainage = result
+        if result is not None:
+            # Choose the mode that fits this area, so nobody has to know
+            # about outlets; the hint says it was set automatically.
+            self.drainage_combo.blockSignals(True)
+            self.drainage_combo.setCurrentIndex(0 if result["fits_one_outlet"] else 1)
+            self.drainage_combo.blockSignals(False)
+        self._update_drainage_hint()
+
+    def _drainage_mismatch(self):
+        """True when 'One outlet' is chosen for an area that doesn't drain
+        to one outlet."""
+        return (self._drainage is not None and not self._drainage["fits_one_outlet"]
+                and not self.drainage_combo.currentData())
+
+    def _update_drainage_hint(self, *_):
+        c = SimulationWindowConsts
+        if self._drainage_checking:
+            text = c.DRAINAGE_CHECKING
+        elif self._drainage is None:
+            self.input_form.setRowVisible(self.drainage_hint, False)
+            return
+        else:
+            d = self._drainage
+            pct = round(100 * d["share"])
+            fits_one = d["fits_one_outlet"]
+            every_edge = bool(self.drainage_combo.currentData())
+            on_map = c.DRAINAGE_ON_MAP if d.get("exits") else ""
+            if every_edge != fits_one:  # the mode chosen automatically
+                template = c.DRAINAGE_AUTO_EVERY if every_edge else c.DRAINAGE_AUTO_ONE
+                text = template.format(pct=pct, where=on_map)
+            elif every_edge:
+                text = c.DRAINAGE_COULD_BE_ONE.format(pct=pct)
+            else:
+                text = c.DRAINAGE_MISMATCH_ONE.format(pct=pct)
+            if d.get("interior_holes"):
+                text += c.DRAINAGE_HOLES.format(n=d["interior_holes"])
+            text = text.replace("<a ", f"<a style='color:{DRAINAGE_LINK_COLOR};' ")
+            if self._drainage_mismatch():
+                text = f"<span style='color:{DRAINAGE_WARNING_COLOR};'>{text}</span>"
+            if d.get("inflows"):
+                where = c.DRAINAGE_INFLOWS_ON_MAP if d["inflows"][0].get("lon") is not None else ""
+                text += (f"<br><span style='color:{DRAINAGE_WARNING_COLOR};'>"
+                         f"{c.DRAINAGE_INFLOWS.format(n=len(d['inflows']), where=where)}</span>")
+        self.drainage_hint.setText(text)
+        self.input_form.setRowVisible(self.drainage_hint, True)
+        self._show_drainage_markers()
+
+    def _show_drainage_markers(self):
+        """Marks on the map where water leaves (the outlet, or the biggest
+        exits for 'Every edge') and where rivers flow in from outside."""
+        c = SimulationWindowConsts
+        d = self._drainage
+        markers = []
+        if d and not self._drainage_checking:
+            exits = d.get("exits") or []
+            if not self.drainage_combo.currentData():
+                exits = exits[:1]
+                markers += [dict(lng=e["lon"], lat=e["lat"], kind="outlet",
+                                 label=c.MARKER_OUTLET.format(pct=round(100 * e["share"])))
+                            for e in exits]
+            else:
+                markers += [dict(lng=e["lon"], lat=e["lat"], kind="exit",
+                                 label=c.MARKER_EXIT.format(pct=round(100 * e["share"])))
+                            for e in exits]
+            markers += [dict(lng=i["lon"], lat=i["lat"], kind="inflow", label=c.MARKER_INFLOW)
+                        for i in d.get("inflows") or []]
+        # Fit the map to the whole DEM the first time, so every marker shows.
+        fit = None
+        if markers and self._dem_bounds and not self._drainage_markers_fitted:
+            fit = self._dem_bounds
+            self._drainage_markers_fitted = True
+        self.map_widget.set_markers(markers, fit)
+
+    def _on_drainage_hint_link(self, href):
+        self.drainage_combo.setCurrentIndex(1 if href == "open" else 0)
+
+    def _confirm_drainage_mode(self):
+        """Before a run with 'One outlet' on an area that doesn't drain to
+        one outlet: offer 'Every edge', run as chosen, or cancel."""
+        if not self._drainage_mismatch():
+            return True
+        c = SimulationWindowConsts
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(c.TITLE_DRAINAGE_MISMATCH)
+        box.setText(c.MSG_DRAINAGE_MISMATCH.format(pct=round(100 * self._drainage["share"])))
+        switch = box.addButton(c.BTN_SWITCH_EVERY_EDGE, QMessageBox.ButtonRole.AcceptRole)
+        run_anyway = box.addButton(c.BTN_RUN_ONE_OUTLET, QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(switch)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is switch:
+            self.drainage_combo.setCurrentIndex(1)
+            return True
+        return clicked is run_anyway
 
     def _on_toggle_dem_boundary(self, checked):
         if not checked:

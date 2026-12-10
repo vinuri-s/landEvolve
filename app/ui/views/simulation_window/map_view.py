@@ -58,6 +58,16 @@ class MapViewWidget:
         script = f"if (typeof setGeoJsonLayer !== 'undefined') setGeoJsonLayer('{layer_id}', {geojson_str}, '{line_color}', '{fill_color}', {fill_opacity}, {fit});"
         self.web_view.page().runJavaScript(script)
 
+    def set_markers(self, markers: list, fit_bounds: dict = None):
+        """Replaces the drainage markers on the map: each a dict with lng,
+        lat, kind ("outlet", "exit" or "inflow") and a short label. With
+        `fit_bounds` (south/west/north/east) the map zooms to show it all."""
+        import json
+        fit = json.dumps(fit_bounds) if fit_bounds else "null"
+        script = (f"if (typeof setDrainageMarkers !== 'undefined') "
+                  f"setDrainageMarkers({json.dumps(markers)}, {fit});")
+        self.web_view.page().runJavaScript(script)
+
     def remove_overlay(self, layer_id: str):
         """Removes a specific GeoJSON overlay from the map."""
         script = f"if (typeof removeGeoJsonLayer !== 'undefined') removeGeoJsonLayer('{layer_id}');"

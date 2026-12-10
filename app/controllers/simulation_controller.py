@@ -27,6 +27,9 @@ class SimulationController:
     def get_geotiff_bounds(self, tiff_path):
         return self.sim_service.get_geotiff_bounds(tiff_path)
 
+    def check_single_outlet(self, tiff_path):
+        return self.sim_service.check_single_outlet(tiff_path)
+
     def run_has_uplift(self, output_dir):
         return self.sim_service.run_has_uplift(output_dir)
 

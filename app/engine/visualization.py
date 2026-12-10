@@ -5,7 +5,7 @@ import os
 
 from app.core.constants import SimulationDefaults
 from app.core.logging.manager import LogManager
-from app.engine.io import symmetric_limit
+from app.engine.io import range_note, symmetric_limit
 
 logger = LogManager.get_logger("engine")
 
@@ -348,7 +348,9 @@ def generate_3d_comparison_html(
         # is showing (and that tectonic uplift was removed from the difference).
         _diff_caption = ("Final terrain coloured by change: red = ground lowered (eroded), "
                          "blue = ground raised (deposited)"
-                         + (" — tectonic uplift removed" if uplift_subtracted else ""))
+                         + (" — tectonic uplift removed" if uplift_subtracted else "")
+                         + "<br>" + range_note(max(abs(cmin), abs(cmax)),
+                                               auto=vmin is None or vmax is None))
         _caps = {
             "out":  "Terrain at the end of the run — colour shows ground height (m)",
             "in":   "Terrain at the start of the run — colour shows ground height (m)",
@@ -494,11 +496,17 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
         frames_data = [np.asarray(snap, dtype=float).reshape(shape)[::sr, ::sc]
                        for snap in snapshots]
 
-        # Symmetric scale across the whole run so colors are comparable frame-to-frame.
-        if vmin is not None and vmax is not None:
+        # One symmetric scale for every frame, so colours mean the same thing
+        # throughout. It is taken from the final change at full resolution
+        # (same rule as the 2D map of that change), so the last frame looks
+        # exactly like the Difference Map (or Geomorphic Change map when
+        # uplift was removed). Pooling every frame instead would pull the
+        # limit down with the near-zero early frames.
+        auto_scale = vmin is None or vmax is None
+        if not auto_scale:
             cmin, cmax = vmin, vmax
         else:
-            scale = symmetric_limit(np.concatenate([f[np.isfinite(f)] for f in frames_data]))
+            scale = symmetric_limit(snapshots[-1])
             cmin, cmax = -scale, scale
 
         target_shape = frames_data[0].shape
@@ -571,7 +579,10 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
             title=dict(text="How the Ground Has Changed So Far"
                        "<br><span style='font-size:13px;color:gray'>Change since the start: "
                        "red = ground lowered (eroded), blue = ground raised (deposited). "
-                       "Press Play or drag the slider (years).</span>"),
+                       "Press Play or drag the slider (years).<br>"
+                       + range_note(max(abs(cmin), abs(cmax)), auto=auto_scale,
+                                    area="map by the end of the run")
+                       + "</span>"),
             autosize=True,
             yaxis=dict(autorange="reversed", scaleanchor="x", constrain="domain", **_ya),
             xaxis=dict(constrain="domain", **_xa),
@@ -838,9 +849,10 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
             arr[~mask_crop] = np.nan
             frames_data.append(arr)
 
-        # Symmetric scale from the feature's own change range (not diluted by
-        # the rest of the grid), so small features still show visible color.
-        scale = symmetric_limit(np.concatenate([f[np.isfinite(f)] for f in frames_data]))
+        # Symmetric scale from the feature's own final change (not diluted by
+        # the rest of the grid, so small features still show visible colour),
+        # used for every frame: the same rule as the sediment timeline.
+        scale = symmetric_limit(frames_data[-1])
         cmin, cmax = -scale, scale
 
         target_shape = mask_crop.shape
@@ -942,6 +954,9 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
         ]
 
         fig.update_layout(
+            title=dict(text="<span style='font-size:13px;color:gray'>"
+                       + range_note(scale, area="feature by the end of the run")
+                       + "</span>", x=0.5, xanchor="center", y=0.98, yanchor="top"),
             autosize=True,
             yaxis=dict(autorange="reversed", scaleanchor="x",
                        constrain="domain", title="Northing (rows)"),
@@ -971,7 +986,7 @@ def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, outpu
                 pad=dict(t=50),
                 steps=slider_steps,
             )],
-            margin=dict(l=65, r=50, b=65, t=55),
+            margin=dict(l=65, r=50, b=65, t=80),
         )
 
         fig.write_html(

@@ -60,6 +60,7 @@ class Carousel2DWidget(QWidget):
 
         self.lbl_scale = QLabel(Carousel2DWidgetConsts.LBL_SCALE_RANGE)
         scale_layout.addWidget(self.lbl_scale)
+        self.lbl_scale.setToolTip(Carousel2DWidgetConsts.TT_SCALE_RANGE)
 
         diff_max = self.image_paths.get(SimulationResultKeys.DIFF_MAX, 1.0)
 
@@ -68,6 +69,7 @@ class Carousel2DWidget(QWidget):
         self.spin_scale.setDecimals(2)
         self.spin_scale.setValue(float(diff_max))
         self.spin_scale.setSingleStep(0.1)
+        self.spin_scale.setToolTip(Carousel2DWidgetConsts.TT_SCALE_RANGE)
         scale_layout.addWidget(self.spin_scale)
 
         self.btn_apply_scale = QPushButton(Carousel2DWidgetConsts.BTN_APPLY_SCALE)

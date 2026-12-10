@@ -50,7 +50,8 @@ class BoundaryModes:
     """How water and sediment leave the modelled area (see runner.py)."""
     # One outlet (lowest edge cell); all other edges closed. For a catchment.
     CATCHMENT = "catchment"
-    # Every edge is an outlet. For a whole mountain or any multi-direction area.
+    # Every edge is an outlet. For any area that is not one clipped catchment
+    # (a square cut-out, a hillside, a terrace, a whole mountain ...).
     OPEN = "open"
 
     # Short names shown in Run Details and simulation_details.txt; the setup
@@ -268,12 +269,17 @@ class Carousel2DWidgetConsts:
     BTN_FINAL = "Final Elevation"
     BTN_DIFF = "Difference Map"
     LBL_SCALE_RANGE = "Scale Range (±m):"
+    TT_SCALE_RANGE = ("The colour scale runs from minus this to plus this many metres. "
+                      "Automatic: it fits 99% of the map, and the few places that changed "
+                      "more show in the darkest colour. Type a number and press "
+                      "‘Apply Scale’ to change it.")
     BTN_APPLY_SCALE = "Apply Scale"
     BTN_RESET_SCALE = "Reset to Auto"
-    CHK_SYMLOG = "Enhance small changes (log)"
+    CHK_SYMLOG = "Logarithmic colour scale"
     CHK_REMOVE_UPLIFT = "Remove tectonic uplift"
-    TT_SYMLOG = ("Use a symmetric-log color scale so faint erosion stays visible "
-                 "even when deposition dominates the range.")
+    TT_SYMLOG = ("Stretches the colours near zero so small changes show, while large "
+                 "changes still look different from each other. The colours are not "
+                 "evenly spaced, so read the values from the colour bar.")
     TT_REMOVE_UPLIFT = ("Show erosion/deposition with the tectonic uplift subtracted "
                         "(final - initial - uplift), so the geomorphic signal is visible.")
 
@@ -375,8 +381,46 @@ class SimulationWindowConsts:
     MSG_QUIT_WITH_RUNS = ("{count} run(s) still going. If you close the app now, they stop and "
                           "their results are lost.\n\nClose anyway?")
     # "Water Leaves Through:" options; they start with BoundaryModes.LABELS.
-    DRAINAGE_ONE_OUTLET = f"{BoundaryModes.LABELS[BoundaryModes.CATCHMENT]} (a river basin or catchment)"
-    DRAINAGE_EVERY_EDGE = f"{BoundaryModes.LABELS[BoundaryModes.OPEN]} (a whole mountain or volcano)"
+    DRAINAGE_ONE_OUTLET = f"{BoundaryModes.LABELS[BoundaryModes.CATCHMENT]} (a catchment clipped to its ridges)"
+    DRAINAGE_EVERY_EDGE = f"{BoundaryModes.LABELS[BoundaryModes.OPEN]} (any other area, e.g. a square cut-out)"
+    # Hint under "Water Leaves Through", from a quick drainage check of the
+    # DEM (engine/drainage_check.py). Links switch the mode.
+    DRAINAGE_CHECKING = "Checking how this area drains…"
+    # Shown when the mode is the one chosen automatically. {where} is
+    # DRAINAGE_ON_MAP when the outlets are marked on the map, else empty.
+    DRAINAGE_AUTO_ONE = ("✓ Set automatically: {pct}% of this area drains to one outlet, "
+                         "so water and sediment leave there{where}.")
+    DRAINAGE_AUTO_EVERY = ("✓ Set automatically: water leaves this area in many places (the "
+                           "biggest exit takes {pct}%), so it can leave anywhere around the "
+                           "edge{where}.")
+    DRAINAGE_ON_MAP = " (marked on the map)"
+    DRAINAGE_MISMATCH_ONE = (
+        "⚠ Only {pct}% of this area drains to one outlet. With ‘One outlet’, water from "
+        "the rest is forced over ridges to reach it, and sediment piles up against the "
+        "map edges. That isn’t real. <a href='open'>Use ‘Every edge’</a>, or clip the "
+        "DEM to a single catchment.")
+    DRAINAGE_INFLOWS = (
+        "⚠ {n} river(s) or stream(s) flow into this area from outside{where}. Their water "
+        "from upstream isn’t in the model, so erosion along them will be too low. For "
+        "accurate results, include more of the area upstream.")
+    DRAINAGE_INFLOWS_ON_MAP = " (▲ on the map)"
+    # Map markers.
+    MARKER_OUTLET = "Water leaves here ({pct}%)"
+    MARKER_EXIT = "{pct}% leaves here"
+    MARKER_INFLOW = "River flows in"
+    DRAINAGE_COULD_BE_ONE = (
+        "{pct}% of this area drains to one outlet, so it looks like a catchment. "
+        "<a href='catchment'>‘One outlet’</a> fits it better: with ‘Every edge’, "
+        "the ridges around it can’t erode.")
+    DRAINAGE_HOLES = (" It also has {n} NoData gap(s) inside it (lakes or missing data), "
+                      "which ‘One outlet’ treats as islands and ‘Every edge’ as drains.")
+    TITLE_DRAINAGE_MISMATCH = "‘One Outlet’ May Not Fit"
+    MSG_DRAINAGE_MISMATCH = (
+        "Only {pct}% of this area drains to one outlet. With ‘One outlet’, water from the "
+        "rest is forced over ridges to reach it, and sediment piles up against the map "
+        "edges, which isn’t real.\n\n‘Every edge’ fits this area better.")
+    BTN_SWITCH_EVERY_EDGE = "Use ‘Every Edge’ and Run"
+    BTN_RUN_ONE_OUTLET = "Run with ‘One Outlet’"
     FIRST_EFFECT_PLACEHOLDER = f"e.g. {SimulationDefaults.FIRST_EFFECT_THRESHOLD:g}"
     # DEM preview line under the map.
     DEM_INFO_LINE = ("Size: {width}×{height} px &nbsp;·&nbsp; Area: {area} "

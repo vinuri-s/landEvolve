@@ -21,6 +21,25 @@ GEOMORPHIC_SUBTITLE = ("Erosion and deposition only (tectonic uplift removed): "
                        "red = lowered, blue = raised")
 
 
+def range_note(limit, auto=True, area="map", log=False):
+    """One plain line saying what the colour scale of a change map covers,
+    shown with every difference map, 3D change view and animation so the
+    numbers on the colour bar aren't a mystery. `auto` is the automatic
+    scale (symmetric_limit, which fits 99% of the cells); otherwise the
+    user typed the value. `area` names what is shown ("map", "feature").
+    `log` adds that the colours are on a logarithmic scale."""
+    if auto:
+        note = (f"Colour scale ±{limit:.2f} m: fits 99% of the {area}. "
+                "The few places that changed more show in the darkest colour.")
+    else:
+        note = (f"Colour scale ±{limit:.2f} m (set by you). "
+                "Places that changed more show in the darkest colour.")
+    if log:
+        note += ("\nLogarithmic: colours near zero are stretched so small changes show; "
+                 "read the values from the colour bar.")
+    return note
+
+
 # Earth-tone elevation colormap (green lowland -> olive -> brown -> pale tan
 # highland), used with hillshading in plot_topography so terrain reads like a
 # natural aerial/satellite photo instead of matplotlib's default flat 'terrain'
@@ -142,7 +161,8 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
     """
     fig, ax = plt.subplots(figsize=(12, 8))
 
-    if vmin is None or vmax is None:
+    auto_scale = vmin is None or vmax is None
+    if auto_scale:
         max_abs = symmetric_limit(data)
         vmin = -max_abs
         vmax = max_abs
@@ -166,12 +186,23 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
         im = ax.imshow(data.reshape(shape), cmap='RdBu', vmin=vmin, vmax=vmax,
                        alpha=overlay_alpha)
 
-    fig.colorbar(im, ax=ax, label='Change in ground height (m)  —  red: lowered, blue: raised')
+    # Arrows on both ends: some places changed more than the scale shows.
+    cbar = fig.colorbar(im, ax=ax, label='Change in ground height (m)  —  red: lowered, blue: raised',
+                        extend='both')
+    if scaling == "symlog":
+        # Plain metres (0.1, 1, -1) instead of powers of ten.
+        from matplotlib.ticker import FuncFormatter
+        cbar.formatter = FuncFormatter(lambda v, _: f"{v:g}")
+        cbar.update_ticks()
 
     titled(ax, title, subtitle or DIFF_SUBTITLE)
     apply_map_axes(ax, shape, cell_size)
 
     plt.tight_layout()
+    # What the colour scale covers, in plain words, under the map.
+    fig.subplots_adjust(bottom=max(fig.subplotpars.bottom, 0.13 if scaling == "symlog" else 0.1))
+    fig.text(0.5, 0.015, range_note(max_abs, auto=auto_scale, log=scaling == "symlog"),
+             ha="center", va="bottom", fontsize=10, color="0.25", linespacing=1.5)
     plt.savefig(output_path)
     plt.close()
 

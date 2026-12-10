@@ -3,6 +3,8 @@
 // removeGeoJsonLayer and toggle3D through runJavaScript, so they stay global.
 var map;
 var is3D = false;
+var centerMarker = null;
+var drainageMarkers = [];
 
 window.onload = function() {
     if (typeof maplibregl === 'undefined') {
@@ -61,10 +63,42 @@ window.onload = function() {
     }));
 
     // Add a marker
-    new maplibregl.Marker()
+    centerMarker = new maplibregl.Marker()
         .setLngLat(center)
         .addTo(map);
 };
+
+// Where water leaves the area ("outlet" / "exit") and where rivers flow in
+// from outside ("inflow"), each with a short label. Replaces any earlier
+// markers; hides the plain centre pin while they show, so it isn't taken for
+// the outlet. fitBounds {south, west, north, east} zooms to the whole DEM.
+function setDrainageMarkers(markers, fitBounds) {
+    if (!map) return;
+    drainageMarkers.forEach(function(m) { m.remove(); });
+    drainageMarkers = [];
+    (markers || []).forEach(function(m) {
+        var el = document.createElement('div');
+        el.className = 'drain-marker drain-' + m.kind;
+        var icon = document.createElement('span');
+        icon.className = 'drain-icon';
+        icon.textContent = m.kind === 'inflow' ? '\u25B2' : '\u25BC';
+        var label = document.createElement('span');
+        label.className = 'drain-label';
+        label.textContent = m.label;
+        el.appendChild(icon);
+        el.appendChild(label);
+        drainageMarkers.push(new maplibregl.Marker({ element: el, anchor: 'left', offset: [-9, 0] })
+            .setLngLat([m.lng, m.lat]).addTo(map));
+    });
+    if (centerMarker) {
+        if (drainageMarkers.length) centerMarker.remove();
+        else centerMarker.addTo(map);
+    }
+    if (fitBounds) {
+        map.fitBounds([[fitBounds.west, fitBounds.south], [fitBounds.east, fitBounds.north]],
+                      { padding: 50, duration: 0 });
+    }
+}
 
 function toggle3D() {
     if (!map) return;
