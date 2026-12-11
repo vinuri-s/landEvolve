@@ -99,6 +99,9 @@ class Carousel2DWidget(QWidget):
 
         self.scale_controls.hide()
         layout.addWidget(self.scale_controls)
+        # True once the user applies their own scale range; Reset to Auto
+        # (or switching uplift removal) goes back to the automatic one.
+        self._custom_scale = False
 
         self.lbl_image.set_placeholder(Carousel2DWidgetConsts.LBL_LOADING)
         self.lbl_image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -117,19 +120,24 @@ class Carousel2DWidget(QWidget):
 
     def on_remove_uplift_toggled(self):
         # Reload the matching precomputed difference image at auto scale.
+        self._custom_scale = False
         self.chk_symlog.setChecked(False)
         self.show_diff()
 
     def apply_custom_scale(self):
+        self._custom_scale = True
         val = self.spin_scale.value()
         self._regenerate_diff_map(vmin=-val, vmax=val)
 
     def reset_scale(self):
+        self._custom_scale = False
         self._regenerate_diff_map(vmin=None, vmax=None)
 
     def on_symlog_toggled(self):
-        # Re-render the difference map with the current scale + new scaling mode.
-        if self.chk_symlog.isChecked():
+        # Re-render with the new scaling mode, keeping the range: the user's
+        # own value if they applied one, otherwise the automatic one (so the
+        # map's caption doesn't call the automatic value "set by you").
+        if self._custom_scale:
             val = self.spin_scale.value()
             self._regenerate_diff_map(vmin=-val, vmax=val)
         else:

@@ -21,6 +21,12 @@ GEOMORPHIC_SUBTITLE = ("Erosion and deposition only (tectonic uplift removed): "
                        "red = lowered, blue = raised")
 
 
+def is_auto_limit(limit, data):
+    """True when a scale the user typed is the automatic one anyway (equal
+    at the 2 decimals the app shows), so it's described as automatic."""
+    return round(float(limit), 2) == round(symmetric_limit(data), 2)
+
+
 def range_note(limit, auto=True, area="map", log=False):
     """One plain line saying what the colour scale of a change map covers,
     shown with every difference map, 3D change view and animation so the
@@ -168,6 +174,7 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
         vmax = max_abs
     else:
         max_abs = max(abs(vmin), abs(vmax))
+        auto_scale = is_auto_limit(max_abs, data)
 
     # Optional shaded-relief underlay.
     draped = hillshade_elev is not None

@@ -5,7 +5,7 @@ import os
 
 from app.core.constants import SimulationDefaults
 from app.core.logging.manager import LogManager
-from app.engine.io import range_note, symmetric_limit
+from app.engine.io import is_auto_limit, range_note, symmetric_limit
 
 logger = LogManager.get_logger("engine")
 
@@ -350,7 +350,8 @@ def generate_3d_comparison_html(
                          "blue = ground raised (deposited)"
                          + (" — tectonic uplift removed" if uplift_subtracted else "")
                          + "<br>" + range_note(max(abs(cmin), abs(cmax)),
-                                               auto=vmin is None or vmax is None))
+                                               auto=(vmin is None or vmax is None
+                                                     or is_auto_limit(max(abs(cmin), abs(cmax)), z_diff))))
         _caps = {
             "out":  "Terrain at the end of the run — colour shows ground height (m)",
             "in":   "Terrain at the start of the run — colour shows ground height (m)",

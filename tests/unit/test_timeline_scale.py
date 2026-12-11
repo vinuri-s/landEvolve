@@ -36,3 +36,23 @@ def test_a_logarithmic_map_says_so():
     from app.engine.io import range_note
     assert "Logarithmic" in range_note(1.0, log=True)
     assert "Logarithmic" not in range_note(1.0)
+
+
+def test_a_typed_scale_equal_to_the_automatic_one_counts_as_automatic():
+    from app.engine.io import is_auto_limit
+    data = np.linspace(-2.0, 2.0, 1001)
+    auto = symmetric_limit(data)                 # 1.96
+    assert is_auto_limit(round(auto, 2), data)   # what the box shows
+    assert not is_auto_limit(auto + 0.05, data)
+
+
+def test_difference_map_caption_for_a_typed_automatic_value(tmp_path, monkeypatch):
+    import app.engine.io as io
+    notes = []
+    real = io.range_note
+    monkeypatch.setattr(io, "range_note", lambda *a, **k: notes.append(k.get("auto")) or real(*a, **k))
+    data = np.linspace(-2.0, 2.0, 400)
+    auto = round(symmetric_limit(data), 2)
+    io.plot_difference(data, (20, 20), "Difference Map", str(tmp_path / "a.png"), vmin=-auto, vmax=auto)
+    io.plot_difference(data, (20, 20), "Difference Map", str(tmp_path / "b.png"), vmin=-0.5, vmax=0.5)
+    assert notes == [True, False]
