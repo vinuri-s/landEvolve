@@ -3,7 +3,7 @@ import os
 
 from PyQt6.QtWidgets import QMessageBox
 from app.core.constants import (
-    BoundaryModes, ComponentDataKeys, SimulationDefaults, SimulationParamKeys,
+    BoundaryModes, ComponentDataKeys, SimulationParamKeys,
     SimulationValidatorConsts as Msg,
 )
 
@@ -24,7 +24,7 @@ class SimulationValidator:
                            components_list: list,
                            track_feature: bool = False,
                            feature_shapefile: str = "",
-                           first_effect_threshold_text: str = str(SimulationDefaults.FIRST_EFFECT_THRESHOLD),
+                           first_effect_threshold_text: str = "",
                            open_edges: bool = False) -> dict:
 
         sim_obj = {}
@@ -98,16 +98,18 @@ class SimulationValidator:
                 return None
             sim_obj[SimulationParamKeys.FEATURE_SHAPEFILE] = feature_shapefile
 
-            # First-effect threshold: positive metres; fall back to the default
-            # on blank/invalid input rather than blocking the run.
-            try:
-                threshold = float(first_effect_threshold_text)
-                if threshold <= 0:
-                    raise ValueError
-            except (ValueError, TypeError):
-                QMessageBox.warning(parent_window, Msg.TITLE_INVALID, Msg.MSG_BAD_THRESHOLD)
-                threshold = SimulationDefaults.FIRST_EFFECT_THRESHOLD
-            sim_obj[SimulationParamKeys.FIRST_EFFECT_THRESHOLD] = threshold
+            # Change that counts: blank means automatic (no value is sent and
+            # the run uses its defaults); anything else must be positive
+            # metres, else the run falls back to automatic.
+            text = (first_effect_threshold_text or "").strip()
+            if text:
+                try:
+                    threshold = float(text)
+                    if threshold <= 0:
+                        raise ValueError
+                    sim_obj[SimulationParamKeys.FIRST_EFFECT_THRESHOLD] = threshold
+                except (ValueError, TypeError):
+                    QMessageBox.warning(parent_window, Msg.TITLE_INVALID, Msg.MSG_BAD_THRESHOLD)
         else:
             sim_obj[SimulationParamKeys.FEATURE_SHAPEFILE] = None
 

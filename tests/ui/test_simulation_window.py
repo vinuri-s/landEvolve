@@ -36,18 +36,26 @@ def test_starts_with_defaults(window):
     assert window.output_folder_field.path()
 
 
-def test_feature_tracking_shows_and_hides_its_rows(window):
+def test_sites_are_optional_a_file_is_all_it_takes(window, monkeypatch):
+    """No tick: choosing a sites file turns the assessment on, its ✕ off."""
     form = window.input_form
-    rows = (window.feature_shapefile_field, window.first_effect_threshold_edit)
-    assert not any(form.isRowVisible(r) for r in rows)
+    field = window.feature_shapefile_field
+    monkeypatch.setattr(window.controller, "load_sites_as_geojson",
+                        lambda path, dem: '{"type": "FeatureCollection", "features": []}')
+    assert form.isRowVisible(field.parentWidget())       # always offered
+    assert not form.isRowVisible(window.first_effect_threshold_edit)
+    assert field.clear_btn.isHidden()
 
-    window.track_feature_checkbox.setChecked(True)
-    assert all(form.isRowVisible(r) for r in rows)
+    field.set_path("sites.kml")
+    window._show_sites_overlay(fit=False)
+    assert form.isRowVisible(window.first_effect_threshold_edit)
+    assert not field.clear_btn.isHidden()
 
-    window.feature_shapefile_field.set_path("feature.shp")
-    window.track_feature_checkbox.setChecked(False)
-    assert not any(form.isRowVisible(r) for r in rows)
-    assert window.feature_shapefile_field.path() == ""
+    window.first_effect_threshold_edit.setText("0.5")
+    field.clear_btn.click()
+    assert field.path() == "" and window.first_effect_threshold_edit.text() == ""
+    assert not form.isRowVisible(window.first_effect_threshold_edit)
+    assert window.show_sites_checkbox.isHidden()
 
 
 def test_browsing_for_dem_and_output_folder(qtbot, window, monkeypatch, dem_path, tmp_path):
@@ -309,6 +317,18 @@ def test_rivers_flowing_in_are_warned_about_and_marked(window, markers):
     assert [m["kind"] for m in markers["markers"]].count("inflow") == 2
 
 
+def test_outlet_tick_is_on_by_default_and_hides_only_the_outlet(window, markers):
+    tick = window.show_outlet_checkbox
+    assert tick.isHidden()                       # nothing found yet
+    checked(window, 0.98, inflows=1)
+    assert not tick.isHidden() and tick.isChecked()
+    assert [m["kind"] for m in markers["markers"]] == ["outlet", "inflow"]
+    tick.setChecked(False)
+    assert [m["kind"] for m in markers["markers"]] == ["inflow"]   # warnings stay
+    tick.setChecked(True)
+    assert [m["kind"] for m in markers["markers"]] == ["outlet", "inflow"]
+
+
 def test_drainage_hint_hidden_when_the_check_fails(window):
     window.input_tiff_path = "C:/data/area.tif"
     window._on_drainage_checked(window.input_tiff_path, None)
@@ -348,3 +368,30 @@ def test_no_question_when_the_mode_fits(window, monkeypatch):
 
 def test_dem_boundary_is_shown_by_default(window):
     assert window.show_dem_boundary_checkbox.isChecked()
+
+
+def test_sites_show_their_names_and_a_tick_to_hide_them(window, monkeypatch):
+    import json
+    geojson = json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "geometry": None,
+         "properties": {"name": "Lake Pearson", "label_lng": 171.77, "label_lat": -43.11}}]})
+    monkeypatch.setattr(window.controller, "load_sites_as_geojson", lambda path, dem: geojson)
+    labels = []
+    monkeypatch.setattr(window.map_widget, "set_site_labels", labels.append)
+    window.feature_shapefile_field.set_path("sites.kml")
+    tick = window.show_sites_checkbox
+    assert tick.isHidden()
+
+    window._show_sites_overlay(fit=False)
+    assert labels[-1] == [{"lng": 171.77, "lat": -43.11, "name": "Lake Pearson"}]
+    assert not tick.isHidden() and tick.isChecked()
+
+    tick.setChecked(False)              # hidden from the map, still tracked
+    assert labels[-1] == []
+    assert window.feature_shapefile_field.path()     # still assessed
+    tick.setChecked(True)
+    assert labels[-1][0]["name"] == "Lake Pearson"
+
+    window.feature_shapefile_field.clear_btn.click()
+    assert labels[-1] == []
+    assert tick.isHidden()

@@ -133,9 +133,8 @@ class SimulationLogger:
 
     @staticmethod
     def _feature_tracking_lines(sim_params: dict, output_data: dict) -> list:
-        """The "Feature Tracking" section: off, or the shapefile, the
-        first-effect threshold and (once the run has finished) when the
-        feature was first affected."""
+        """The "Sites" section: off, or the sites file, the change that
+        counts and (once the run has finished) each site's result."""
         c = SimulationDetailsConsts
         lines = [c.HEADER_FEATURE_TRACKING]
         if not sim_params.get(SimulationParamKeys.TRACK_FEATURE):
@@ -145,16 +144,23 @@ class SimulationLogger:
         shapefile = sim_params.get(SimulationParamKeys.FEATURE_SHAPEFILE)
         lines.append(c.LBL_FEATURE_SHAPEFILE.format(
             os.path.basename(shapefile) if isinstance(shapefile, str) and shapefile else "Unknown"))
-        threshold = sim_params.get(SimulationParamKeys.FIRST_EFFECT_THRESHOLD,
-                                   SimulationDefaults.FIRST_EFFECT_THRESHOLD)
-        lines.append(c.LBL_FIRST_EFFECT_THRESHOLD.format(float(threshold)))
+        threshold = sim_params.get(SimulationParamKeys.FIRST_EFFECT_THRESHOLD)
+        if threshold:
+            lines.append(c.LBL_FIRST_EFFECT_THRESHOLD.format(float(threshold)))
+        else:
+            lines.append(c.LBL_THRESHOLD_AUTO.format(SimulationDefaults.SITE_CHANGE_THRESHOLD))
 
-        first_effect = output_data.get(SimulationResultKeys.TRACKER_FIRST_EFFECT)
-        if isinstance(first_effect, dict):
-            if first_effect.get("detected") and first_effect.get("time") is not None:
-                lines.append(c.LBL_FIRST_AFFECTED.format(float(first_effect["time"])))
-            elif first_effect.get("max_observed") is not None:
-                lines.append(c.LBL_NEVER_AFFECTED.format(float(first_effect["max_observed"])))
+        sites = output_data.get(SimulationResultKeys.SITES)
+        if isinstance(sites, dict):
+            for site in sites.get("sites", []):
+                first = site.get("first_affected_years")
+                lines.append(c.LBL_SITE.format(
+                    site=site.get("site"), status=site.get("status"),
+                    first=c.LBL_SITE_FIRST.format(round(first, 1)) if first is not None else c.LBL_SITE_NEVER,
+                    low=site.get("max_lowered_m", 0.0), high=site.get("max_raised_m", 0.0),
+                    area=site.get("area_changed_pct", 0.0)))
+            if sites.get("skipped"):
+                lines.append(c.LBL_SITES_SKIPPED.format(", ".join(sites["skipped"])))
         return lines
 
     @staticmethod

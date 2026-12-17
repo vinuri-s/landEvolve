@@ -72,11 +72,18 @@ def test_feature_tracking_keeps_the_threshold(valid_inputs, warnings_shown):
     assert settings[Keys.FIRST_EFFECT_THRESHOLD] == 0.5
 
 
-@pytest.mark.parametrize("text", ["", "abc", "0", "-1"])
-def test_bad_threshold_falls_back_to_default_with_warning(valid_inputs, warnings_shown, text):
+def test_blank_threshold_means_automatic(valid_inputs, warnings_shown):
+    settings = validate(valid_inputs, track_feature=True, feature_shapefile="river.shp",
+                        first_effect_threshold_text="  ")
+    assert Keys.FIRST_EFFECT_THRESHOLD not in settings
+    assert warnings_shown == []
+
+
+@pytest.mark.parametrize("text", ["abc", "0", "-1"])
+def test_bad_threshold_falls_back_to_automatic_with_warning(valid_inputs, warnings_shown, text):
     settings = validate(valid_inputs, track_feature=True, feature_shapefile="river.shp",
                         first_effect_threshold_text=text)
-    assert settings[Keys.FIRST_EFFECT_THRESHOLD] == 0.01
+    assert Keys.FIRST_EFFECT_THRESHOLD not in settings
     assert len(warnings_shown) == 1
 
 

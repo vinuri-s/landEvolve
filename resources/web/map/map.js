@@ -5,6 +5,7 @@ var map;
 var is3D = false;
 var centerMarker = null;
 var drainageMarkers = [];
+var siteLabels = [];
 
 window.onload = function() {
     if (typeof maplibregl === 'undefined') {
@@ -170,6 +171,21 @@ function setGeoJsonLayer(layerId, geoJsonData, color, fillColor, fillOpacity, fi
         var b = _boundsOfGeoJson(geoJsonData);
         if (b) map.fitBounds(b, { padding: 80, maxZoom: 19, duration: 800 });
     }
+}
+
+// Each site's name on the map, at a point inside the site. `labels` is a
+// list of {lng, lat, name}; an empty list removes them.
+function setSiteLabels(labels) {
+    if (!map) return;
+    siteLabels.forEach(function(m) { m.remove(); });
+    siteLabels = [];
+    (labels || []).forEach(function(l) {
+        var el = document.createElement('div');
+        el.className = 'site-label';
+        el.textContent = l.name;
+        siteLabels.push(new maplibregl.Marker({ element: el, anchor: 'center' })
+            .setLngLat([l.lng, l.lat]).addTo(map));
+    });
 }
 
 function removeGeoJsonLayer(layerId) {

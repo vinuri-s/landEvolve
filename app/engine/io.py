@@ -64,6 +64,65 @@ def titled(ax, main, sub=None, fontsize=14, sub_fontsize=9.5):
                 fontsize=sub_fontsize, color="0.40", style="italic")
 
 
+# The run's sites (if any), as outlines in grid pixel coordinates, saved in
+# the results folder so a redrawn map can show them too.
+SITE_OUTLINES_FILE = "site_outlines.json"
+
+
+def nosites_path(png_path):
+    """Where the copy of a map without the sites is saved, e.g. mask.png ->
+    mask_nosites.png. The map itself always keeps them."""
+    root, ext = os.path.splitext(png_path)
+    return f"{root}_nosites{ext}"
+
+
+def load_site_outlines(folder):
+    """The sites saved by a run in `folder`, or None."""
+    import json
+    path = os.path.join(folder, SITE_OUTLINES_FILE)
+    if not os.path.exists(path):
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f) or None
+    except (OSError, ValueError) as e:
+        logger.warning(f"Couldn't read {path}: {e}")
+        return None
+
+
+# Sites are drawn in neutral black with a thin white edge, so they read on
+# red, blue and grey without looking like erosion or deposition.
+SITE_LINE = "#111111"
+SITE_HALO = "white"
+
+
+def draw_site_outlines(ax, sites):
+    """The user's sites on a map drawn with imshow: a thin outline and a
+    small numbered badge just outside each one (numbers match the Site
+    Impact table), so nothing covers the change inside. `sites` is a list
+    of {"n", "name", "rings": [[xs, ys], ...]} in pixel coordinates.
+    Returns the artists drawn, so a live map can show or hide them."""
+    artists = []
+    if not sites:
+        return artists
+    for site in sites:
+        colour = SITE_LINE
+        rings = site.get("rings") or []
+        for xs, ys in rings:
+            artists += ax.plot(xs, ys, color=SITE_HALO, linewidth=2.4, alpha=0.9)
+            artists += ax.plot(xs, ys, color=colour, linewidth=1.2)
+        if rings:
+            all_x = np.concatenate([np.asarray(r[0], dtype=float) for r in rings])
+            all_y = np.concatenate([np.asarray(r[1], dtype=float) for r in rings])
+            artists.append(ax.annotate(
+                str(site["n"]), (float(all_x.max()), float(all_y.min())),
+                xytext=(7, 7), textcoords="offset points", ha="center", va="center",
+                fontsize=8, fontweight="bold", color="white",
+                bbox=dict(boxstyle="circle,pad=0.25", fc=colour, ec=SITE_HALO, lw=1),
+                annotation_clip=False))
+    return artists
+
+
 def symmetric_limit(data, percentile=99.0, default=1.0):
     """Half-width L of a symmetric (-L, +L) colour scale for change data: the
     given percentile of |change| over the finite cells. Falls back to
@@ -154,7 +213,8 @@ def plot_topography(data, shape, title, output_path, cmap=None, vmin=None, vmax=
     plt.close()
 
 def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
-                    scaling="linear", hillshade_elev=None, subtitle=None, cell_size=None):
+                    scaling="linear", hillshade_elev=None, subtitle=None, cell_size=None,
+                    sites=None):
     """Render an erosion/deposition difference map.
 
     scaling="linear" keeps the original symmetric RdBu scale. scaling="symlog"
@@ -202,6 +262,7 @@ def plot_difference(data, shape, title, output_path, vmin=None, vmax=None,
         cbar.formatter = FuncFormatter(lambda v, _: f"{v:g}")
         cbar.update_ticks()
 
+    draw_site_outlines(ax, sites)
     titled(ax, title, subtitle or DIFF_SUBTITLE)
     apply_map_axes(ax, shape, cell_size)
 
@@ -314,7 +375,8 @@ def change_class_labels(info):
 
 def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
                                  uplift_removed=False, hillshade_elev=None,
-                                 reference_tif=None, cell_size=None):
+                                 reference_tif=None, cell_size=None, sites=None,
+                                 events=None):
     """Render a five-class change map: strong erosion / erosion / stable /
     deposition / strong deposition (see classify_change for the thresholds).
 
@@ -329,6 +391,9 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
     If reference_tif (the original input DEM, for georeferencing) is
     supplied, the class codes (-2..+2) are also saved as a GeoTIFF alongside
     the PNG (same basename, .tif extension), for use in GIS software.
+
+    `events` (from science_plots.change_events) marks where the ground first
+    started to change (circle) and where it changed most (star).
 
     Returns (output_path, info) with info from classify_change.
     """
@@ -361,18 +426,52 @@ def plot_erosion_deposition_mask(data, shape, output_path, threshold=None,
     labels = change_class_labels(info)
     legend = [Patch(facecolor=colour, edgecolor="#999999", label=labels[code])
               for code, _, colour in CHANGE_CLASSES]
-    ax.legend(handles=legend, loc="upper left", bbox_to_anchor=(1.02, 1.0),
-              framealpha=0.95, fontsize=9.5, title="How much the ground changed",
-              title_fontsize=10)
+    classes_legend = ax.legend(handles=legend, loc="upper left", bbox_to_anchor=(1.02, 1.0),
+                               framealpha=0.95, fontsize=9.5, title="How much the ground changed",
+                               title_fontsize=10)
 
+    if events:
+        # Onset and peak: a cyan circle and a gold star, explained in a second
+        # legend under the classes (so nothing is written over the map).
+        from matplotlib.lines import Line2D
+        first, big = events["first"], events["biggest"]
+
+        def what(ev):
+            verb = "lowered" if ev["value"] < 0 else "raised"
+            return f"{verb} {_fmt_m(abs(ev['value']))} m"
+
+        # Small, but a dark edge round each keeps them easy to spot on any
+        # colour without hiding the change around them.
+        ax.scatter([first["col"]], [first["row"]], s=70, facecolors="none",
+                   edgecolors="#111111", linewidths=3.2, zorder=5)
+        ax.scatter([first["col"]], [first["row"]], s=70, facecolors="none",
+                   edgecolors="#00e5ff", linewidths=1.6, zorder=5)
+        ax.scatter([big["col"]], [big["row"]], s=95, marker="*", facecolors="#ffd400",
+                   edgecolors="#111111", linewidths=0.9, zorder=6)
+        ax.add_artist(classes_legend)
+        ax.legend(handles=[
+            Line2D([], [], marker="o", linestyle="", markersize=8, markerfacecolor="none",
+                   markeredgecolor="#00e5ff", markeredgewidth=1.8,
+                   label=f"First change: by year {first.get('seen_at', first['time']):g} "
+                         f"({what(first)} by then)\n"
+                         f"at {first['where']}"),
+            Line2D([], [], marker="*", linestyle="", markersize=11, markerfacecolor="#ffd400",
+                   markeredgecolor="#111111", markeredgewidth=0.9,
+                   label=f"Biggest change: {what(big)} (began ≈ {big['time']:.0f} yr)\n"
+                         f"at {big['where']}"),
+        ], loc="upper left", bbox_to_anchor=(1.02, 0.55), framealpha=0.95, fontsize=9.5,
+            title="When and where it started", title_fontsize=10, labelspacing=1.1)
+
+    draw_site_outlines(ax, sites)
     titled(ax, "Erosion / Deposition Map",
             "Where the ground was lowered (red) or raised (blue), grouped by how much"
             + (" — tectonic uplift removed" if uplift_removed else ""))
     apply_map_axes(ax, shape, cell_size)
 
     plt.tight_layout()
-    # bbox_inches="tight" keeps the outside-the-map legend from being clipped.
-    plt.savefig(output_path, bbox_inches="tight")
+    # bbox_inches="tight" keeps the outside-the-map legends from being clipped
+    # (the first one has to be named, or only the last one is measured).
+    plt.savefig(output_path, bbox_inches="tight", bbox_extra_artists=[classes_legend])
     plt.close()
 
     return output_path, info
@@ -385,7 +484,7 @@ SEPARATE_MAP_FLOOR = 0.05
 
 def plot_erosion_and_deposition_separately(data, shape, output_path, hillshade_elev=None,
                                            cell_size=None, uplift_removed=False,
-                                           floor=SEPARATE_MAP_FLOOR):
+                                           floor=SEPARATE_MAP_FLOOR, sites=None):
     """Erosion and deposition as two maps side by side, each on its own
     colour scale.
 
@@ -423,6 +522,7 @@ def plot_erosion_and_deposition_separately(data, shape, output_path, hillshade_e
                 im = ax.imshow(values, cmap=cmap, norm=Normalize(vmin=0.0, vmax=vmax),
                                interpolation="nearest")
                 fig.colorbar(im, ax=ax, label=cbar_label, shrink=0.75, extend="max")
+            draw_site_outlines(ax, sites)
             share_txt = f"{share:.0f}%" if share >= 1 or share == 0 else "<1%"
             titled(ax, heading, f"{share_txt} of the area changed by more than {_fmt_m(floor)} m",
                    fontsize=13, sub_fontsize=9.5)

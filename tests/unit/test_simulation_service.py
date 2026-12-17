@@ -80,7 +80,8 @@ def test_difference_map_redraw_picks_the_run_raster(service, tmp_path, monkeypat
     result = service.regenerate_run_difference_map(str(tmp_path), png, geomorphic=geomorphic,
                                                    vmin=-1, vmax=1, scaling="symlog")
     assert result == 2.5
-    assert calls == [(str(tmp_path / tif), png, {"vmin": -1, "vmax": 1, "scaling": "symlog"})]
+    assert calls == [(str(tmp_path / tif), png, {"vmin": -1, "vmax": 1, "scaling": "symlog",
+                                                       "show_sites": True})]
 
 
 def test_difference_map_redraw_without_its_raster_fails_quietly(service, tmp_path):

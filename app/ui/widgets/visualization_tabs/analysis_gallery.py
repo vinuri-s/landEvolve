@@ -1,7 +1,8 @@
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QListWidget,
-    QListWidgetItem, QSplitter, QSizePolicy
+    QListWidgetItem, QSplitter, QSizePolicy, QToolButton, QCheckBox
 )
+import os
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtCore import Qt
 from app.core.constants import AnalysisGalleryConsts, SimulationResultsWindowConsts
@@ -70,6 +71,7 @@ class AnalysisGalleryWidget(QWidget):
         side.setMinimumWidth(220)
         side.setMaximumWidth(380)
         splitter.addWidget(side)
+        self.side = side
 
         # ---- Right: header + toolbar + viewer ------------------------------
         main = QWidget()
@@ -78,6 +80,12 @@ class AnalysisGalleryWidget(QWidget):
         main_lay.setSpacing(4)
 
         header = QHBoxLayout()
+        # Folds the list away so the plot gets the whole width; Left/Right
+        # still move between plots while it is hidden.
+        self.toggle_list_btn = QToolButton()
+        self.toggle_list_btn.setAutoRaise(True)
+        self.toggle_list_btn.clicked.connect(lambda: self.set_list_visible(self.side.isHidden()))
+        header.addWidget(self.toggle_list_btn, 0, Qt.AlignmentFlag.AlignTop)
         titles = QVBoxLayout()
         titles.setSpacing(0)
         self.lbl_title = QLabel()
@@ -93,6 +101,12 @@ class AnalysisGalleryWidget(QWidget):
         # and click-drag pans. Small zoom in / zoom out / fit icons sit at the
         # right of the header.
         self.lbl_image = ZoomableImageView()
+        # For maps saved with the run's sites on them (and a copy without).
+        self.chk_sites = QCheckBox(AnalysisGalleryConsts.CHK_SHOW_SITES)
+        self.chk_sites.setToolTip(AnalysisGalleryConsts.TT_SHOW_SITES)
+        self.chk_sites.setChecked(True)
+        self.chk_sites.toggled.connect(lambda _: self._load_current())
+        header.addWidget(self.chk_sites, 0, Qt.AlignmentFlag.AlignTop)
         header.addWidget(ZoomControls(self.lbl_image), 0, Qt.AlignmentFlag.AlignTop)
         main_lay.addLayout(header)
         self.lbl_image.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
@@ -114,14 +128,26 @@ class AnalysisGalleryWidget(QWidget):
         QShortcut(QKeySequence(Qt.Key.Key_Right), self, activated=self.show_next)
 
         self.list.setCurrentRow(0)
+        self.set_list_visible(True)
         self._load_current()
+
+    def set_list_visible(self, visible):
+        """Shows or folds away the list of plots."""
+        self.side.setVisible(visible)
+        c = AnalysisGalleryConsts
+        self.toggle_list_btn.setText(c.BTN_HIDE_LIST if visible else c.BTN_SHOW_LIST)
+        self.toggle_list_btn.setToolTip(c.TT_HIDE_LIST if visible else c.TT_SHOW_LIST)
 
     def _load_current(self):
         title, path, desc = self.items[self.index]
         self.lbl_title.setText(title)
         self.lbl_desc.setText(desc)
         self.lbl_desc.setVisible(bool(desc))
-        self.lbl_image.load(path)
+        from app.engine.io import nosites_path
+        without = nosites_path(path)
+        has_sites = os.path.exists(without)
+        self.chk_sites.setVisible(has_sites)
+        self.lbl_image.load(without if has_sites and not self.chk_sites.isChecked() else path)
 
         # Keep the list in sync without re-triggering jump_to.
         self.list.blockSignals(True)

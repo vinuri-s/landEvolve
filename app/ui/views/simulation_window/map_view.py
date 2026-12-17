@@ -58,6 +58,14 @@ class MapViewWidget:
         script = f"if (typeof setGeoJsonLayer !== 'undefined') setGeoJsonLayer('{layer_id}', {geojson_str}, '{line_color}', '{fill_color}', {fill_opacity}, {fit});"
         self.web_view.page().runJavaScript(script)
 
+    def set_site_labels(self, labels: list):
+        """Shows each site's name on the map: a list of dicts with lng, lat
+        and name. An empty list removes them."""
+        import json
+        script = (f"if (typeof setSiteLabels !== 'undefined') "
+                  f"setSiteLabels({json.dumps(labels)});")
+        self.web_view.page().runJavaScript(script)
+
     def set_markers(self, markers: list, fit_bounds: dict = None):
         """Replaces the drainage markers on the map: each a dict with lng,
         lat, kind ("outlet", "exit" or "inflow") and a short label. With

@@ -27,8 +27,8 @@ def test_settings_include_boundary_and_feature_tracking(qtbot):
     qtbot.addWidget(dialog)
     text = dialog.details_text.toPlainText()
     assert "Water Leaves Through: Every edge" in text
-    assert "Feature Shapefile: river.shp" in text
-    assert "First-Effect Threshold: 0.01 m" in text
+    assert "Sites File: river.shp" in text
+    assert "Change That Counts: 0.01 m" in text
 
 
 def test_shows_average_ram(qtbot):

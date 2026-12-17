@@ -145,16 +145,19 @@ class SimulationService:
         """True when a result file (plot, HTML page) a run reported is on disk."""
         return bool(path) and os.path.isfile(path)
 
-    def generate_3d_model(self, input_tiff, final_tiff_path, html_output, vmin=None, vmax=None, force_diff_mode=False, remove_uplift=False):
+    def generate_3d_model(self, input_tiff, final_tiff_path, html_output, vmin=None, vmax=None, force_diff_mode=False, remove_uplift=False,
+                          height_stretch=None):
         from app.engine.visualization import generate_3d_comparison_html
-        return generate_3d_comparison_html(input_tiff, final_tiff_path, html_output, vmin=vmin, vmax=vmax, force_diff_mode=force_diff_mode, remove_uplift=remove_uplift)
+        return generate_3d_comparison_html(input_tiff, final_tiff_path, html_output, vmin=vmin, vmax=vmax, force_diff_mode=force_diff_mode, remove_uplift=remove_uplift,
+                                           height_stretch=height_stretch)
 
     @staticmethod
     def run_has_uplift(output_dir):
         """True when a run's output folder holds a tectonic uplift raster."""
         return bool(output_dir) and os.path.exists(os.path.join(output_dir, "uplift.tif"))
 
-    def generate_3d_for_run(self, output_dir, vmin=None, vmax=None, force_diff_mode=False, remove_uplift=False):
+    def generate_3d_for_run(self, output_dir, vmin=None, vmax=None, force_diff_mode=False, remove_uplift=False,
+                            height_stretch=None):
         """Build the 3D before/after view for a finished run from the rasters
         in its output folder. Uses the run's own init.tif (not the source DEM)
         so both surfaces share one grid even if the DEM was reprojected.
@@ -166,11 +169,12 @@ class SimulationService:
             logger.error(f"3D view: init.tif/final.tif missing in {output_dir}")
             return False, html_path
         result = self.generate_3d_model(init_tif, final_tif, html_path, vmin=vmin, vmax=vmax,
-                                        force_diff_mode=force_diff_mode, remove_uplift=remove_uplift)
+                                        force_diff_mode=force_diff_mode, remove_uplift=remove_uplift,
+                                        height_stretch=height_stretch)
         return result, html_path
 
     def regenerate_run_difference_map(self, output_dir, png_path, geomorphic=False,
-                                      vmin=None, vmax=None, scaling="linear"):
+                                      vmin=None, vmax=None, scaling="linear", show_sites=True):
         """Redraw a finished run's 2D difference map into `png_path` with a
         new colour range or scaling. `geomorphic` picks the uplift-removed
         difference (diff_geomorphic.tif) instead of the plain one (diff.tif).
@@ -183,7 +187,8 @@ class SimulationService:
             logger.error(f"Difference map: {diff_tif} not found")
             return False
         from app.engine.visualization import regenerate_2d_difference_map
-        return regenerate_2d_difference_map(diff_tif, png_path, vmin=vmin, vmax=vmax, scaling=scaling)
+        return regenerate_2d_difference_map(diff_tif, png_path, vmin=vmin, vmax=vmax,
+                                            scaling=scaling, show_sites=show_sites)
 
     @staticmethod
     def _resolution_unit(crs):

@@ -320,8 +320,10 @@ def _detect_change_events(snapshots, times, shape, threshold, mask=None):
                 cross_t = times[f - 1] + frac * (times[f] - times[f - 1])
             else:
                 cross_t = times[f]
+            # "seen_at": the first saved snapshot showing it (the honest
+            # answer when snapshots are far apart).
             first = {"time": float(max(cross_t, 0.0)), "row": int(r), "col": int(c),
-                     "value": float(raw[r, c])}
+                     "value": float(raw[r, c]), "seen_at": float(times[f])}
             break
         prev_abs = cur_abs
 
@@ -343,25 +345,20 @@ def _detect_change_events(snapshots, times, shape, threshold, mask=None):
     return first, biggest
 
 
-def plot_change_events_map(snapshots, times, shape, output_path,
-                           input_tiff=None,
-                           change_threshold=SimulationDefaults.FIRST_EFFECT_THRESHOLD,
-                           uplift_removed=False, elevation=None, cell_size=None):
-    """Static map of cumulative erosion/deposition with the *first* and *biggest*
-    elevation-change events marked. Annotates each with when it happened, the
-    change magnitude, and its location (easting/northing if the input GeoTIFF is
-    georeferenced, otherwise grid row/col).
+def change_events(snapshots, times, shape, input_tiff=None,
+                  change_threshold=SimulationDefaults.FIRST_EFFECT_THRESHOLD):
+    """Where and when the ground first started to change, and where it
+    changed most, for marking on the Erosion / Deposition map.
 
-    elevation: optional terrain (e.g. final elevation) drawn as a shaded-
-    relief underlay beneath the semi-transparent change map, same treatment
-    as the Difference Map."""
+    Returns {"first", "biggest"} (each with row, col, time, value and a
+    readable "where": easting/northing if the input GeoTIFF is
+    georeferenced, otherwise grid row/col), or None if nothing changed by
+    more than the threshold."""
     try:
         first, biggest = _detect_change_events(snapshots, times, shape, change_threshold)
         if first is None:
-            logger.info("Change-events map skipped: no change crossed the threshold.")
+            logger.info("Change events: no change crossed the threshold.")
             return None
-
-        final = np.asarray(snapshots[-1], dtype=float).reshape(shape)
 
         # Resolve pixel (row, col) -> world (easting, northing) + CRS label.
         to_world, crs_label = None, None
@@ -407,55 +404,13 @@ def plot_change_events_map(snapshots, times, shape, output_path,
                 return f"E {e:,.0f}, N {n:,.0f}"
             return f"row {ev['row']}, col {ev['col']}"
 
-        scale = symmetric_limit(final)
-
-        fig, ax = plt.subplots(figsize=(12, 8))
-        draped = elevation is not None
-        if draped:
-            draw_hillshade(ax, elevation, shape)
-        im = ax.imshow(final, cmap="RdBu", vmin=-scale, vmax=scale,
-                       alpha=0.6 if draped else 1.0)
-        fig.colorbar(im, ax=ax, label="Change in ground height (m)  —  red: lowered, blue: raised")
-
-        # First change (cyan circle) and biggest change (gold star). No inline
-        # text labels on the map itself -- the legend below (outside the map)
-        # already names the two symbols, and the caption gives the full
-        # time/magnitude/location detail for each.
-        ax.scatter([first["col"]], [first["row"]], s=240, facecolors="none",
-                   edgecolors="#00b8d4", linewidths=2.5, zorder=5, label="First change")
-        ax.scatter([biggest["col"]], [biggest["row"]], s=300, marker="*",
-                   facecolors="#ffd400", edgecolors="#1a1a1a", linewidths=1.5, zorder=6,
-                   label="Biggest change")
-        # Legend explaining the two marker symbols, placed outside the map
-        # itself (below the axes, above the caption) so it never sits on top
-        # of the terrain/change data -- only the marker symbols (circle,
-        # star) appear inside the diagram, at their actual locations.
-        handles, labels = ax.get_legend_handles_labels()
-        fig.legend(handles, labels, loc="lower center", bbox_to_anchor=(0.5, 0.095),
-                  ncol=2, framealpha=0.9, fontsize=10)
-
-        def verb(ev):
-            return "erosion" if ev["value"] < 0 else "deposition"
-
-        crs_note = f"   (coords in {crs_label})" if crs_label else ""
-        _titled(ax, "Onset and Peak of Landscape Change",
-                "Where the ground first started to change (circle) and where it changed most (star)"
-                + (" — tectonic uplift removed" if uplift_removed else ""))
-        apply_map_axes(ax, shape, cell_size)
-        caption = (
-            f"First change: t ≈ {first['time']:.0f} yr, "
-            f"Δ {first['value']:+.2f} m ({verb(first)}) @ {location(first)}\n"
-            f"Biggest change: began ≈ {biggest['time']:.0f} yr, "
-            f"Δ {biggest['value']:+.2f} m ({verb(biggest)}) @ {location(biggest)}"
-            f"{crs_note}"
-        )
-        fig.text(0.5, 0.01, caption, ha="center", va="bottom", fontsize=10)
-        fig.subplots_adjust(bottom=0.26)
-        plt.savefig(output_path)
-        plt.close()
-        return output_path
+        crs_note = f" ({crs_label})" if crs_label else ""
+        first, biggest = dict(first), dict(biggest)
+        first["where"] = location(first) + crs_note
+        biggest["where"] = location(biggest) + crs_note
+        return {"first": first, "biggest": biggest}
     except Exception as e:
-        logger.error(f"Change-events map failed: {e}", exc_info=True)
+        logger.error(f"Change events failed: {e}", exc_info=True)
         return None
 
 

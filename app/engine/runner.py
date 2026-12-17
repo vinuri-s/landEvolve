@@ -14,6 +14,7 @@ from app.engine.components import (
     TectonicsComponent,
 )
 from app.engine.io import (
+    nosites_path,
     save_geotiff,
     plot_topography,
     plot_difference,
@@ -27,14 +28,13 @@ from app.engine.visualization import (
     diagnose_space_regime,
     generate_sediment_timeline_html,
     generate_terrain_timeline_html,
-    generate_feature_tracking_timeline_html,
 )
 from app.engine.science_plots import (
     refresh_drainage,
     plot_sediment_flux,
     plot_drainage_network,
     plot_soil_thickness,
-    plot_change_events_map,
+    change_events,
     plot_change_profiles,
 )
 from app.core.config import Config
@@ -218,8 +218,11 @@ class SimulationRunner:
         tif = self.params["input_tiff_path"]
         total_time = self.params["simulation_period"]
         dt = self.params["time_step"]
-        first_effect_threshold = float(self.params.get(
-            SimulationParamKeys.FIRST_EFFECT_THRESHOLD, SimulationDefaults.FIRST_EFFECT_THRESHOLD))
+        # The change that counts: the user's value if they gave one; else
+        # each output's own default (sites and the onset map differ).
+        user_threshold = self.params.get(SimulationParamKeys.FIRST_EFFECT_THRESHOLD)
+        first_effect_threshold = float(user_threshold or SimulationDefaults.FIRST_EFFECT_THRESHOLD)
+        site_threshold = float(user_threshold or SimulationDefaults.SITE_CHANGE_THRESHOLD)
 
         self.log(5, "Loading DEM...")
         rm = RasterModel(geo_tiff_file=tif)
@@ -351,21 +354,28 @@ class SimulationRunner:
         steps = len(step_dts)
         t = 0.0
         
-        # Setup Feature Tracker
-        from app.engine.feature_tracker import FeatureTracker
+        # Sites (feature tracking): what happens at each place the user gave.
+        from app.engine.feature_tracker import SiteTracker
         import os
-        
-        track_feature = self.params.get("track_feature", False)
-        feature_shp = self.params.get("feature_shapefile")
-        
+
+        track_feature = self.params.get(SimulationParamKeys.TRACK_FEATURE, False)
+        feature_shp = self.params.get(SimulationParamKeys.FEATURE_SHAPEFILE)
+
         tracker = None
         if track_feature and feature_shp and os.path.exists(feature_shp):
-            self.log(18, "Initializing Feature Tracker...")
-            tracker = FeatureTracker(feature_shp, ref_tif)
-            tracker.exclude_cells(self._nodata_mask)
-            if tracker.mask is not None:
+            self.log(18, "Reading sites...")
+            try:
+                tracker = SiteTracker(feature_shp, ref_tif, site_threshold,
+                                      exclude=self._nodata_mask)
+            except Exception as e:  # tracking is optional; the run goes on
+                self.log(18, f"Couldn't read the sites file, so sites aren't tracked: {e}")
+                tracker = None
+            if tracker is not None and tracker.active:
+                self.log(18, f"Tracking {len(tracker.masks)} site(s); change that counts "
+                             f"{site_threshold:g} m.")
                 tracker.record_step(0.0, grid.at_node["topographic__elevation"])
-            else:
+            elif tracker is not None:
+                self.log(18, "None of the sites are on the DEM's data, so none are tracked.")
                 tracker = None
 
         # Capture cumulative-change snapshots for the sediment-flow timeline.
@@ -466,26 +476,56 @@ class SimulationRunner:
         plot_topography(final, grid.shape, f"Terrain After {total_time:g} Years",
                         str(self.output_dir / "final.png"), cell_size=cell_size)
         diff_sub = DIFF_SUBTITLE_WITH_UPLIFT if cumulative_uplift is not None else DIFF_SUBTITLE
+        # The user's sites, drawn on the 2D maps and the erosion timeline,
+        # and saved so a redrawn difference map shows them too.
+        site_outlines = tracker.outlines() if tracker else None
+        if site_outlines:
+            import json
+            from app.engine.io import SITE_OUTLINES_FILE
+            with open(self.output_dir / SITE_OUTLINES_FILE, "w", encoding="utf-8") as f:
+                json.dump(site_outlines, f)
         self.log(87, "Plotting difference map...")
         max_diff = plot_difference(diff, grid.shape, "Difference Map", str(self.output_dir / "diff.png"),
-                                   hillshade_elev=final, subtitle=diff_sub, cell_size=cell_size)
+                                   hillshade_elev=final, subtitle=diff_sub, cell_size=cell_size,
+                                   sites=site_outlines)
 
         # Five-class erosion/deposition map (strong/moderate erosion, stable,
         # moderate/strong deposition). Its class shares also feed the
         # headline summary, so the numbers and the map always agree.
         self.log(88, "Plotting erosion/deposition map...")
+        # Sediment timeline, budget and onset/peak marks are about erosion/deposition, so strip the
+        # tectonic uplift from each snapshot when tectonics ran.
+        if cumulative_uplift is not None:
+            sediment_snapshots = [s - u for s, u in zip(timeline_snapshots, timeline_uplift)]
+        else:
+            sediment_snapshots = timeline_snapshots
+
         mask_png = str(self.output_dir / "mask.png")
+        # Onset and peak of change, marked on the same map.
+        events = change_events(sediment_snapshots, timeline_times, grid.shape,
+                               input_tiff=ref_tif, change_threshold=first_effect_threshold)
         _, class_info = plot_erosion_deposition_mask(
             signal_diff, grid.shape, mask_png,
             uplift_removed=cumulative_uplift is not None,
-            hillshade_elev=final, reference_tif=ref_tif, cell_size=cell_size)
+            hillshade_elev=final, reference_tif=ref_tif, cell_size=cell_size,
+            sites=site_outlines, events=events)
+        if site_outlines:
+            plot_erosion_deposition_mask(
+                signal_diff, grid.shape, nosites_path(mask_png),
+                uplift_removed=cumulative_uplift is not None,
+                hillshade_elev=final, cell_size=cell_size, events=events)
         summary = self._headline_summary(signal_diff, class_info, grid, total_time,
                                          uplift_removed=cumulative_uplift is not None)
         self.log(88, "Plotting separate erosion and deposition maps...")
         separate_change_plot = plot_erosion_and_deposition_separately(
             signal_diff, grid.shape, str(self.output_dir / "erosion_deposition_separate.png"),
             hillshade_elev=final, cell_size=cell_size,
-            uplift_removed=cumulative_uplift is not None)
+            uplift_removed=cumulative_uplift is not None, sites=site_outlines)
+        if site_outlines and separate_change_plot:
+            plot_erosion_and_deposition_separately(
+                signal_diff, grid.shape, nosites_path(separate_change_plot),
+                hillshade_elev=final, cell_size=cell_size,
+                uplift_removed=cumulative_uplift is not None)
 
         self.log(89, "Writing final.tif...")
         save_geotiff(str(self.output_dir / "final.tif"), final, ref_tif)
@@ -499,18 +539,12 @@ class SimulationRunner:
             geomorphic_diff_png = str(self.output_dir / "diff_geomorphic.png")
             plot_difference(geomorphic_diff, grid.shape, "Geomorphic Change",
                             geomorphic_diff_png, hillshade_elev=final,
-                            subtitle=GEOMORPHIC_SUBTITLE, cell_size=cell_size)
+                            subtitle=GEOMORPHIC_SUBTITLE, cell_size=cell_size,
+                            sites=site_outlines)
             self.log(89, "Writing diff_geomorphic.tif and uplift.tif...")
             save_geotiff(str(self.output_dir / "diff_geomorphic.tif"), geomorphic_diff, ref_tif)
             # Cumulative uplift raster, so the 3D view can subtract it on demand.
             save_geotiff(str(self.output_dir / "uplift.tif"), cumulative_uplift, ref_tif)
-
-        # Sediment timeline and budget are about erosion/deposition, so strip the
-        # tectonic uplift from each snapshot when tectonics ran.
-        if cumulative_uplift is not None:
-            sediment_snapshots = [s - u for s, u in zip(timeline_snapshots, timeline_uplift)]
-        else:
-            sediment_snapshots = timeline_snapshots
 
         # Actual elevation at each snapshot time, for use as the per-frame
         # hillshade backdrop in both animations below. timeline_snapshots[i]
@@ -526,7 +560,7 @@ class SimulationRunner:
         timeline_html = str(self.output_dir / "sediment_timeline.html")
         timeline_result = generate_sediment_timeline_html(
             sediment_snapshots, timeline_times, grid.shape, timeline_html,
-            elevation=terrain_snapshots, cell_size=cell_size,
+            elevation=terrain_snapshots, cell_size=cell_size, sites=site_outlines,
         )
         if timeline_result is False:
             timeline_html = None
@@ -571,14 +605,6 @@ class SimulationRunner:
         self.log(97, "Plotting soil thickness...")
         soil_thickness_plot = plot_soil_thickness(
             grid, str(self.output_dir / "soil_thickness.png"), reference_tif=ref_tif)
-        self.log(98, "Plotting change-events map...")
-        change_events_plot = plot_change_events_map(
-            sediment_snapshots, timeline_times, grid.shape,
-            str(self.output_dir / "change_events.png"),
-            input_tiff=ref_tif,
-            change_threshold=first_effect_threshold,
-            uplift_removed=cumulative_uplift is not None,
-            elevation=final, cell_size=cell_size)
         self.log(98, "Plotting change profiles...")
         profile_plot = plot_change_profiles(
             grid, terrain_snapshots, timeline_times,
@@ -589,7 +615,6 @@ class SimulationRunner:
             "flux_plot": flux_plot,
             "drainage_network_plot": drainage_network_plot,
             "soil_thickness_plot": soil_thickness_plot,
-            "change_events_plot": change_events_plot,
             "profile_plot": profile_plot,
         }
 
@@ -598,32 +623,17 @@ class SimulationRunner:
         # "deposition" and swamps the actual erosion/deposition regime.
         diagnose_space_regime(signal_diff)  # logs the erosion/deposition regime
 
-        tracker_csv = None
-        tracker_plot = None
-        tracker_first_effect = None
-        tracker_timeline_html = None
+        sites = None
         if tracker:
-            self.log(99, "Exporting feature tracking data...")
-            tracker_csv, tracker_plot, tracker_first_effect = tracker.export(
-                str(self.output_dir), first_effect_threshold=first_effect_threshold,
-                cell_area=float(grid.dx) * float(grid.dy),
-            )
-            if tracker_first_effect and tracker_first_effect.get("detected"):
-                self.log(99, f"Feature first affected at ~{tracker_first_effect['time']:g} years "
-                             f"(≥ {tracker_first_effect['threshold']:g} m change)")
-            elif tracker_first_effect:
-                self.log(99, f"Feature never changed by ≥ {tracker_first_effect['threshold']:g} m "
-                             f"(max observed {tracker_first_effect['max_observed']:g} m)")
-
-            self.log(99, "Building feature tracking timeline...")
-            tracker_timeline_html = str(self.output_dir / "feature_tracking_timeline.html")
-            tracker_timeline_result = generate_feature_tracking_timeline_html(
-                sediment_snapshots, timeline_times, grid.shape, tracker.mask,
-                tracker_timeline_html, first_effect=tracker_first_effect,
-                elevation=terrain_snapshots,
-            )
-            if tracker_timeline_result is False:
-                tracker_timeline_html = None
+            self.log(99, "Summarising sites...")
+            sites = tracker.export(str(self.output_dir), cell_area=cell_area,
+                                   final_change=signal_diff, hillshade_elev=final,
+                                   cell_size=cell_size)
+            sites["automatic"] = not user_threshold
+            for site in sites["sites"]:
+                first = site["first_affected_years"]
+                self.log(99, f"{site['site']}: {site['status']}"
+                             + (f", first affected after ~{first:g} years" if first is not None else ""))
 
         self.log(100, "Done")
 
@@ -642,7 +652,6 @@ class SimulationRunner:
             "flux_plot": science_plots["flux_plot"],
             "drainage_network_plot": science_plots["drainage_network_plot"],
             "soil_thickness_plot": science_plots["soil_thickness_plot"],
-            "change_events_plot": science_plots["change_events_plot"],
             "profile_plot": science_plots["profile_plot"],
             "summary": summary,
             "diff_max": max_diff,
@@ -652,10 +661,7 @@ class SimulationRunner:
             "was_reprojected": bool(rm.was_reprojected),
             "time_steps": steps,
             "software": _software_versions(),
-            "tracker_csv": tracker_csv,
-            "tracker_plot": tracker_plot,
-            "tracker_first_effect": tracker_first_effect,
-            "tracker_timeline_html": tracker_timeline_html,
+            "sites": sites,
         }
 
 

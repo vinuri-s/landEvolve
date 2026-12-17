@@ -220,36 +220,27 @@ class SimulationWindow(QMainWindow):
         self.input_form.addRow("", self.drainage_hint)
         self.input_form.setRowVisible(self.drainage_hint, False)
 
-        # The checkbox gets its own full-width row, followed by an info icon.
-        self.track_feature_checkbox = QCheckBox("Track Interested Landscape Feature")
-        track_row = QWidget()
-        track_layout = QHBoxLayout(track_row)
-        track_layout.setContentsMargins(0, 0, 0, 0)
-        track_layout.setSpacing(4)
-        track_layout.addWidget(self.track_feature_checkbox)
-        track_layout.addWidget(make_info_icon(
-            "Enable to monitor a specific feature (e.g. a river, ridge, or "
-            "structure) and see when it's first affected by landscape change."
-        ))
-        track_layout.addStretch()
-        self.input_form.addRow(track_row)
+        # Sites to assess: optional; choosing a file is all it takes. The
+        # "Change That Counts" row below appears once a file is chosen.
+        self.feature_shapefile_field = FileBrowseField(SimulationWindowConsts.SITES_FILE_PLACEHOLDER,
+                                                       clearable=True)
+        sites_row = QWidget()
+        sites_layout = QHBoxLayout(sites_row)
+        sites_layout.setContentsMargins(0, 0, 0, 0)
+        sites_layout.setSpacing(4)
+        sites_layout.addWidget(self.feature_shapefile_field, 1)
+        sites_layout.addWidget(make_info_icon(SimulationWindowConsts.TT_TRACK_SITES))
+        self.input_form.addRow(QLabel(SimulationWindowConsts.LBL_SITES_FILE), sites_row)
 
-        # The next two rows are only shown while feature tracking is ticked
-        # (see _toggle_feature_tracking).
-        self.feature_shapefile_field = FileBrowseField("Upload shapefile (.shp)")
-        self.input_form.addRow(QLabel("Feature Shapefile:"), self.feature_shapefile_field)
-
-        # Change (in metres) at which the tracked feature counts as "first affected".
+        # How much the ground must change at a site to count as affected.
+        # Blank means automatic (SimulationDefaults.SITE_CHANGE_THRESHOLD).
         self.first_effect_threshold_edit = QLineEdit()
-        self.first_effect_threshold_edit.setText(f"{SimulationDefaults.FIRST_EFFECT_THRESHOLD:g}")
         self.first_effect_threshold_edit.setPlaceholderText(SimulationWindowConsts.FIRST_EFFECT_PLACEHOLDER)
-        self.first_effect_threshold_edit.setToolTip(
-            "Change (in metres) the tracked feature must reach for the app to report\n"
-            "its 'first effect' time. Tectonic uplift is excluded from this measure."
-        )
+        self.first_effect_threshold_edit.setToolTip(SimulationWindowConsts.TT_CHANGE_THAT_COUNTS)
         self.input_form.addRow(
-            QLabel("First-Effect Threshold (m):"), self.first_effect_threshold_edit
+            QLabel(SimulationWindowConsts.LBL_CHANGE_THAT_COUNTS), self.first_effect_threshold_edit
         )
+        self.input_form.setRowVisible(self.first_effect_threshold_edit, False)
 
         return group
 
@@ -333,7 +324,25 @@ class SimulationWindow(QMainWindow):
         group_layout.addWidget(self.web_view, 1)
 
         self.show_dem_boundary_checkbox = QCheckBox("Show DEM Boundary (Yellow)")
-        group_layout.addWidget(self.show_dem_boundary_checkbox, 0)
+        # Beside it, a tick for the sites: there (and ticked) only once a
+        # sites file is loaded; unticking only hides them from the map.
+        self.show_sites_checkbox = QCheckBox(SimulationWindowConsts.SITES_LEGEND)
+        self.show_sites_checkbox.setToolTip(SimulationWindowConsts.TT_SITES_LEGEND)
+        self.show_sites_checkbox.hide()
+        # And one for the outlet markers: there once the drainage check has
+        # found where water leaves.
+        self.show_outlet_checkbox = QCheckBox(SimulationWindowConsts.CHK_SHOW_OUTLET)
+        self.show_outlet_checkbox.setToolTip(SimulationWindowConsts.TT_SHOW_OUTLET)
+        self.show_outlet_checkbox.setChecked(True)
+        self.show_outlet_checkbox.hide()
+        map_toggles = QHBoxLayout()
+        map_toggles.setContentsMargins(0, 0, 0, 0)
+        map_toggles.setSpacing(18)
+        map_toggles.addWidget(self.show_dem_boundary_checkbox)
+        map_toggles.addWidget(self.show_outlet_checkbox)
+        map_toggles.addWidget(self.show_sites_checkbox)
+        map_toggles.addStretch()
+        group_layout.addLayout(map_toggles, 0)
 
         self.dem_info_label = QLabel()
         self.dem_info_label.setWordWrap(True)
@@ -373,9 +382,11 @@ class SimulationWindow(QMainWindow):
         self.run_simulation_btn.clicked.connect(self.on_run_simulation_clicked)
         self.drainage_combo.currentIndexChanged.connect(self._update_drainage_hint)
         self.show_dem_boundary_checkbox.toggled.connect(self._on_toggle_dem_boundary)
+        self.show_sites_checkbox.toggled.connect(self._on_toggle_sites)
         self.web_view.loadFinished.connect(self._on_map_load_finished)
 
-        self.track_feature_checkbox.toggled.connect(self._toggle_feature_tracking)
+        self.feature_shapefile_field.cleared.connect(self._on_sites_removed)
+        self.show_outlet_checkbox.toggled.connect(lambda _: self._show_drainage_markers())
         self.feature_shapefile_field.browse_requested.connect(self._on_browse_feature_shapefile)
 
     def on_run_simulation_clicked(self):
@@ -472,16 +483,12 @@ class SimulationWindow(QMainWindow):
             if self.input_tiff_path and self.show_dem_boundary_checkbox.isChecked():
                 self._on_toggle_dem_boundary(True)
 
-            file_path = self.feature_shapefile_field.path()
-            if self.track_feature_checkbox.isChecked() and file_path:
+            if self.feature_shapefile_field.path() and self.show_sites_checkbox.isChecked():
                 try:
-                    results = self.controller.load_shapefiles_as_geojson([file_path])
-                    if results and len(results) > 0:
-                        _, geojson_str = results[0]
-                        self.map_widget.set_overlay('feature-tracker', geojson_str, line_color='white', fill_opacity=0.2)
+                    self._draw_sites(fit=False)
                 except Exception as e:
-                    # Already reported to the user when the shapefile was picked.
-                    logger.warning(f"Couldn't redraw the feature overlay: {e}")
+                    # Already reported to the user when the file was picked.
+                    logger.warning(f"Couldn't redraw the sites: {e}")
 
     def load_initial_data(self):
         self.period_edit.setText(str(SimulationDefaults.PERIOD))
@@ -493,9 +500,6 @@ class SimulationWindow(QMainWindow):
         # anywhere they like.
         default_output_dir = WindowManager.load_last_output_dir() or str(Config.OUTPUTS_DIR)
         self.output_folder_field.set_path(default_output_dir)
-
-        # Hide the feature shapefile uploader initially
-        self._toggle_feature_tracking(False)
 
         # On by default: the outline shows at once which area will be modelled.
         self.show_dem_boundary_checkbox.setChecked(True)
@@ -699,8 +703,12 @@ class SimulationWindow(QMainWindow):
         c = SimulationWindowConsts
         d = self._drainage
         markers = []
+        found = bool(d and not self._drainage_checking and d.get("exits"))
+        self.show_outlet_checkbox.setVisible(found)
         if d and not self._drainage_checking:
             exits = d.get("exits") or []
+            if not self.show_outlet_checkbox.isChecked():
+                exits = []
             if not self.drainage_combo.currentData():
                 exits = exits[:1]
                 markers += [dict(lng=e["lon"], lat=e["lat"], kind="outlet",
@@ -804,52 +812,70 @@ class SimulationWindow(QMainWindow):
         self.dem_info_label.setText(f"{text}<br>{note}" if text else note)
         self.dem_info_label.show()
             
-    def _toggle_feature_tracking(self, checked):
-        # Hides or shows the whole form row: the label and its field together.
-        self.input_form.setRowVisible(self.feature_shapefile_field, checked)
-        self.input_form.setRowVisible(self.first_effect_threshold_edit, checked)
+    def _on_sites_removed(self):
+        """The user removed the sites file (✕): no sites, no threshold row."""
+        self.feature_shapefile_field.clear()
+        self.first_effect_threshold_edit.clear()
+        self.input_form.setRowVisible(self.first_effect_threshold_edit, False)
+        self._clear_sites_overlay()
+
+    def _show_sites_overlay(self, fit=True):
+        """Draws the sites on the map, shows the ticked "Show Sites" box
+        under it and the "Change That Counts" row."""
+        self._draw_sites(fit)
+        self.input_form.setRowVisible(self.first_effect_threshold_edit, True)
+        self.show_sites_checkbox.blockSignals(True)
+        self.show_sites_checkbox.setChecked(True)
+        self.show_sites_checkbox.blockSignals(False)
+        self.show_sites_checkbox.show()
+
+    def _on_toggle_sites(self, checked):
         if not checked:
-            self.feature_shapefile_field.clear()
-            self.map_widget.remove_overlay('feature-tracker')
+            self._hide_sites_drawing()
+            return
+        try:
+            self._draw_sites(fit=False)
+        except Exception as e:
+            logger.warning(f"Couldn't redraw the sites: {e}")
+
+    def _draw_sites(self, fit=True):
+        """The sites on the map, as the run will see them, with their names."""
+        import json
+        geojson_str = self.controller.load_sites_as_geojson(
+            self.feature_shapefile_field.path(), self.input_tiff_path or None)
+        self.map_widget.set_overlay('feature-tracker', geojson_str, line_color='white',
+                                    fill_opacity=0.2, fit_bounds=fit)
+        labels = [{"lng": f["properties"]["label_lng"], "lat": f["properties"]["label_lat"],
+                   "name": f["properties"]["name"]}
+                  for f in json.loads(geojson_str).get("features", [])]
+        self.map_widget.set_site_labels(labels)
+
+    def _hide_sites_drawing(self):
+        self.map_widget.remove_overlay('feature-tracker')
+        self.map_widget.set_site_labels([])
+
+    def _clear_sites_overlay(self):
+        """No sites any more: off the map, and the Show Sites tick goes."""
+        self._hide_sites_drawing()
+        self.show_sites_checkbox.hide()
 
     def _on_browse_feature_shapefile(self):
         from PyQt6.QtWidgets import QFileDialog
+        from app.engine.feature_tracker import SITE_FILE_FILTER
         file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            "Select Feature Shapefile",
-            "",
-            "Shapefiles (*.shp)"
-        )
-        if file_path:
-            self.feature_shapefile_field.set_path(file_path)
+            self, SimulationWindowConsts.LBL_SITES_FILE.rstrip(":"), "", SITE_FILE_FILTER)
+        if not file_path:
+            return
+        self.feature_shapefile_field.set_path(file_path)
+        try:
+            # Draw the sites at once and zoom to them.
+            self._show_sites_overlay(fit=True)
+        except Exception as e:
+            logger.error(f"Couldn't read the sites file: {e}")
+            self._on_sites_removed()
+            QMessageBox.warning(self, SimulationWindowConsts.TITLE_SITES_UNREADABLE,
+                                SimulationWindowConsts.MSG_SITES_UNREADABLE.format(error=e))
 
-            # Instantly draw the shapefile on the map and zoom to it.
-            try:
-                results = self.controller.load_shapefiles_as_geojson([file_path])
-                if results and len(results) > 0:
-                    _, geojson_str = results[0]
-                    # Zoom to the feature so the user sees exactly where it sits.
-                    self.map_widget.set_overlay('feature-tracker', geojson_str, line_color='white', fill_opacity=0.2, fit_bounds=True)
-            except Exception as e:
-                logger.error(f"Failed to generate feature tracking overlay: {e}")
-                # Surface an actionable message: the most common cause is a
-                # cloud-storage (OneDrive/iCloud/Dropbox) file that is still a
-                # placeholder, or a shapefile missing its sidecar files.
-                QMessageBox.warning(
-                    self,
-                    "Couldn't read shapefile",
-                    "The selected shapefile couldn't be opened.\n\n"
-                    "This usually means the app's process isn't allowed to read the folder, "
-                    "which is common for cloud-storage locations (OneDrive/iCloud/Dropbox) on macOS.\n\n"
-                    "Try one of these:\n"
-                    "• Move/copy the shapefile (with its .shx, .dbf, .prj files) into a normal local "
-                    "folder — e.g. Documents or the project's resources folder — and select it there.\n"
-                    "• Grant your launcher file access: System Settings → Privacy & Security → "
-                    "Full Disk Access → enable Terminal (or your IDE), then relaunch.\n"
-                    "• Ensure the .shx, .dbf and .prj companion files sit next to the .shp.\n\n"
-                    f"Details: {e}"
-                )
-            
     def collect_simulation_params(self):
         """Builds the final payload dictionary to pass to the Simulation Engine."""
         output_dir = self.output_folder_field.path()
@@ -861,7 +887,7 @@ class SimulationWindow(QMainWindow):
             time_step_text=self.time_step_edit.text(),
             simulation_number=self.controller.get_next_simulation_number(output_dir),
             components_list=self.table_manager.get_components(),
-            track_feature=self.track_feature_checkbox.isChecked(),
+            track_feature=bool(self.feature_shapefile_field.path()),
             open_edges=bool(self.drainage_combo.currentData()),
             feature_shapefile=self.feature_shapefile_field.path(),
             first_effect_threshold_text=self.first_effect_threshold_edit.text()

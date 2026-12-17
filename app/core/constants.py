@@ -13,8 +13,21 @@ class SimulationDefaults:
     # Default interval between calculations within the simulation
     TIME_STEP = 10
 
-    # Default change (m) at which a tracked feature counts as "first affected"
+    # Change (m) that marks where and when change begins on the "Onset and
+    # Peak of Landscape Change" map, when the user hasn't set one.
     FIRST_EFFECT_THRESHOLD = 0.01
+
+    # Sites (feature tracking, app/engine/feature_tracker.py).
+    # The change that counts at a site when the user leaves it blank: about
+    # the smallest change a repeat LiDAR survey can reliably detect.
+    SITE_CHANGE_THRESHOLD = 0.1
+    # Ground given to sites drawn as points (radius) and lines (half width), m.
+    SITE_POINT_RADIUS_M = 20.0
+    SITE_LINE_HALF_WIDTH_M = 5.0
+    # "Major change": this share of the site changed by the change that
+    # counts, or some part of it by this many times as much.
+    SITE_MAJOR_AREA_SHARE = 0.25
+    SITE_MAJOR_FACTOR = 5.0
 
 
 class ComponentDataKeys:
@@ -77,14 +90,13 @@ class SimulationResultKeys:
     FLUX_PLOT = "flux_plot"
     DRAINAGE_NETWORK_PLOT = "drainage_network_plot"
     SOIL_THICKNESS_PLOT = "soil_thickness_plot"
-    CHANGE_EVENTS_PLOT = "change_events_plot"
     PROFILE_PLOT = "profile_plot"
     SUMMARY = "summary"
     OUTPUT_DIR = "output_dir"
     GRID_SIZE = "grid_size"
     DIFF_MAX = "diff_max"
-    TRACKER_TIMELINE_HTML = "tracker_timeline_html"
-    TRACKER_FIRST_EFFECT = "tracker_first_effect"
+    # Sites (feature tracking): the dict SiteTracker.export returns.
+    SITES = "sites"
     CELL_SIZE = "cell_size"
     CRS = "crs"
     WAS_REPROJECTED = "was_reprojected"
@@ -113,7 +125,31 @@ class SimulationResultsWindowConsts:
     TAB_TIMELINE = "Erosion Timeline"
     TAB_TERRAIN_TIMELINE = "Terrain Evolution"
     TAB_ANALYSIS = "Analysis Plots"
-    TAB_FEATURE_TRACKING_MAP = "Feature Tracking Map"
+    TAB_SITES = "Site Impact"
+    SITES_NOTE = ("Change that counts: {threshold:g} m{auto}. Uplift is removed. "
+                  "Saved in the results folder as sites.gpkg (open in QGIS or ArcGIS), "
+                  "sites_summary.csv and sites_over_time.csv.")
+    SITES_NOTE_AUTO = " (automatic: about what a repeat LiDAR survey can detect)"
+    SITES_SKIPPED = " Not tracked (outside the DEM's data): {names}."
+    SITES_COLUMNS = ("Site", "Status", "First Affected", "Deepest Lowering",
+                     "Highest Raising", "Soil Lost", "Sediment Laid Down", "Area Changed")
+    SITES_HINT = ("Click a site to find it on the map, or click one of its numbers to see where "
+                  "it happened. Scroll to zoom, drag to move.")
+    BTN_WHOLE_MAP = "Whole map"
+    CHK_SHOW_SITES = "Show Sites"
+    SPOT_FIRST = "First changed here (after ~{:g} years)"
+    SPOT_DEEPEST = "Deepest lowering: {}"
+    SPOT_HIGHEST = "Highest raising: {}"
+    CELLS_LOST = "Where it was lowered by more than {:g} m"
+    CELLS_LAID = "Where sediment over {:g} m thick was laid down"
+    CELLS_CHANGED = "Where it changed by more than {:g} m"
+    SPOT_NONE = "Nothing to show: {}"
+    SITES_NEVER = "Not within the run"
+    SITES_YEARS = "after ~{:g} years"
+    TT_SITES_STATUS = ("Stable: nowhere on the site changed by the change that counts.\n"
+                       "Changing: some of it did.\n"
+                       "Major change: a quarter or more of it did, or some part changed\n"
+                       "by five times the change that counts or more.")
     LBL_TIMELINE_NOT_AVAILABLE = "Erosion timeline not available for this simulation."
     LBL_TERRAIN_TIMELINE_NOT_AVAILABLE = "Terrain evolution animation not available for this simulation."
     LBL_ANALYSIS_NOT_AVAILABLE = "No analysis plots available for this simulation."
@@ -137,9 +173,6 @@ class SimulationResultsWindowConsts:
         (SimulationResultKeys.FLUX_PLOT, "Sediment Budget Over Time",
          "Total material removed, laid down again, and washed out of the "
          "area since the start, year by year."),
-        (SimulationResultKeys.CHANGE_EVENTS_PLOT, "Onset and Peak of Landscape Change",
-         "Where the ground first started to change (circle) and where it "
-         "changed most (star)."),
         (SimulationResultKeys.PROFILE_PLOT, "Profiles: How Much the Ground Changed",
          "Ground height along the main flow path and across the spot that "
          "changed most, at the start, halfway and end of the run."),
@@ -156,6 +189,13 @@ class AnalysisGalleryConsts:
     Presentation strings for the AnalysisGalleryWidget.
     """
     LBL_HEADING = "Plots"
+    BTN_HIDE_LIST = "◀ Hide list"
+    BTN_SHOW_LIST = "▶ All plots"
+    TT_HIDE_LIST = "Hide the list, to give the plot more room"
+    TT_SHOW_LIST = "Show the list of plots again"
+    CHK_SHOW_SITES = "Show Sites"
+    TT_SHOW_SITES = ("Your sites, outlined in black with their numbers from the "
+                     "Site Impact tab. Untick to see the colours underneath.")
     LBL_HINT = "Drag to pan when zoomed in  ·  ← / → for other plots"
 
 
@@ -239,12 +279,16 @@ class SimulationDetailsConsts:
     LBL_PEAK_RAM = "Peak RAM: {:.0f} MB"
     HEADER_LOG = "\n=== Progress Log ==="
     LOG_STEPS = "[{first}] Time steps 1–{total} ran ({first} to {last})"
-    HEADER_FEATURE_TRACKING = "\n=== Feature Tracking ==="
+    HEADER_FEATURE_TRACKING = "\n=== Site Impact ==="
     VALUE_OFF = "Off"
-    LBL_FEATURE_SHAPEFILE = "Feature Shapefile: {}"
-    LBL_FIRST_EFFECT_THRESHOLD = "First-Effect Threshold: {:g} m"
-    LBL_FIRST_AFFECTED = "First Affected: about {:g} years into the run"
-    LBL_NEVER_AFFECTED = "First Affected: never (largest change {:g} m)"
+    LBL_FEATURE_SHAPEFILE = "Sites File: {}"
+    LBL_FIRST_EFFECT_THRESHOLD = "Change That Counts: {:g} m"
+    LBL_THRESHOLD_AUTO = "Change That Counts: {:g} m (automatic)"
+    LBL_SITE = ("{site}: {status}; first affected {first}; deepest lowering {low:.3f} m, "
+                "highest raising {high:.3f} m; {area:.0f}% of the site changed")
+    LBL_SITE_FIRST = "after about {:g} years"
+    LBL_SITE_NEVER = "not within the run"
+    LBL_SITES_SKIPPED = "Not tracked (outside the DEM's data): {}"
 
 
 class ProgressTrackerWidgetConsts:
@@ -276,6 +320,9 @@ class Carousel2DWidgetConsts:
     BTN_APPLY_SCALE = "Apply Scale"
     BTN_RESET_SCALE = "Reset to Auto"
     CHK_SYMLOG = "Logarithmic colour scale"
+    CHK_SHOW_SITES = "Show Sites"
+    TT_SHOW_SITES = ("Your sites, outlined in black with their numbers from the "
+                     "Site Impact tab. Untick to see the colours underneath.")
     CHK_REMOVE_UPLIFT = "Remove tectonic uplift"
     TT_SYMLOG = ("Stretches the colours near zero so small changes show, while large "
                  "changes still look different from each other. The colours are not "
@@ -421,7 +468,32 @@ class SimulationWindowConsts:
         "edges, which isn’t real.\n\n‘Every edge’ fits this area better.")
     BTN_SWITCH_EVERY_EDGE = "Use ‘Every Edge’ and Run"
     BTN_RUN_ONE_OUTLET = "Run with ‘One Outlet’"
-    FIRST_EFFECT_PLACEHOLDER = f"e.g. {SimulationDefaults.FIRST_EFFECT_THRESHOLD:g}"
+    FIRST_EFFECT_PLACEHOLDER = f"Automatic ({SimulationDefaults.SITE_CHANGE_THRESHOLD:g} m)"
+    TT_TRACK_SITES = ("Optional. Choose a file of particular places, e.g. heritage sites, "
+                      "roads and other long-lived infrastructure, to get a report on each: "
+                      "whether it erodes or gets buried, by how much, and when change first "
+                      "reaches it. Shapefile, GeoPackage, KML/KMZ, GeoJSON or a CSV of points. "
+                      "Leave it empty to skip this.")
+    LBL_SITES_FILE = "Sites to Assess (optional):"
+    CHK_SHOW_OUTLET = "Show Outlet (Blue)"
+    TT_SHOW_OUTLET = ("The blue markers show where water leaves the area. Unticking only hides "
+                      "them from this map. Orange markers (rivers flowing in) always stay.")
+    SITES_LEGEND = "Show Sites (White)"
+    TT_SITES_LEGEND = ("The sites from your sites file, as the run will see them: "
+                       "points as 20 m circles and lines as 10 m wide strips. "
+                       "Unticking only hides them from this map; they are still assessed.")
+    SITES_FILE_PLACEHOLDER = "e.g. heritage sites, roads and other long-lived infrastructure"
+    LBL_CHANGE_THAT_COUNTS = "Change That Counts (m):"
+    TT_CHANGE_THAT_COUNTS = (
+        "How much the ground must change at a site to count as affected.\n"
+        f"Leave blank for the automatic {SimulationDefaults.SITE_CHANGE_THRESHOLD:g} m, "
+        "about the smallest change a repeat LiDAR survey can detect.\n"
+        "Tectonic uplift is left out of this measure.")
+    TITLE_SITES_UNREADABLE = "Couldn’t Read the Sites File"
+    MSG_SITES_UNREADABLE = ("{error}\n\nUse a shapefile (with its .shx and .dbf files), "
+                            "GeoPackage, KML/KMZ, GeoJSON, or a CSV with one site per row and "
+                            "‘lon’ and ‘lat’ (or ‘x’ and ‘y’) columns. If it’s in OneDrive or "
+                            "another cloud folder, make sure it’s downloaded to this computer.")
     # DEM preview line under the map.
     DEM_INFO_LINE = ("Size: {width}×{height} px &nbsp;·&nbsp; Area: {area} "
                      "&nbsp;·&nbsp; Resolution: {resolution} "
@@ -454,9 +526,9 @@ class SimulationValidatorConsts:
         "'{}' sends water to several neighbours at once, which the "
         "erosion processes can't use. Edit Water Flow Routing and choose "
         "FlowDirectorD8 (or FlowDirectorSteepest).")
-    MSG_NO_SHAPEFILE = "Please select a shapefile for the tracked feature."
-    MSG_BAD_THRESHOLD = ("First-effect threshold must be a positive number; "
-                         f"using {SimulationDefaults.FIRST_EFFECT_THRESHOLD:g} m.")
+    MSG_NO_SHAPEFILE = "Please choose the file with your sites."
+    MSG_BAD_THRESHOLD = ("‘Change That Counts’ must be a positive number of metres; "
+                         f"using the automatic {SimulationDefaults.SITE_CHANGE_THRESHOLD:g} m.")
 
 
 class AddComponentDlgConsts:

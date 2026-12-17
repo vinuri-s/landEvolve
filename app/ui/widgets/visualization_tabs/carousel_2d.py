@@ -95,6 +95,19 @@ class Carousel2DWidget(QWidget):
         self.chk_remove_uplift.setVisible(self._has_geomorphic)
         self.chk_remove_uplift.toggled.connect(self.on_remove_uplift_toggled)
         scale_layout.addWidget(self.chk_remove_uplift)
+
+        # The run's sites on the difference map: shown by default; unticking
+        # redraws a copy without them (the saved map keeps them).
+        import os
+        from app.engine.io import SITE_OUTLINES_FILE
+        out_dir = self.image_paths.get(SimulationResultKeys.OUTPUT_DIR)
+        self._has_sites = bool(out_dir) and os.path.exists(os.path.join(out_dir, SITE_OUTLINES_FILE))
+        self.chk_sites = QCheckBox(Carousel2DWidgetConsts.CHK_SHOW_SITES)
+        self.chk_sites.setToolTip(Carousel2DWidgetConsts.TT_SHOW_SITES)
+        self.chk_sites.setChecked(True)
+        self.chk_sites.setVisible(self._has_sites)
+        self.chk_sites.toggled.connect(self.on_symlog_toggled)
+        scale_layout.addWidget(self.chk_sites)
         scale_layout.addStretch()
 
         self.scale_controls.hide()
@@ -123,6 +136,8 @@ class Carousel2DWidget(QWidget):
         self._custom_scale = False
         self.chk_symlog.setChecked(False)
         self.show_diff()
+        if self._has_sites and not self.chk_sites.isChecked():
+            self._regenerate_diff_map(vmin=None, vmax=None)
 
     def apply_custom_scale(self):
         self._custom_scale = True
@@ -155,10 +170,14 @@ class Carousel2DWidget(QWidget):
         if not diff_png:
             return
         scaling = "symlog" if self.chk_symlog.isChecked() else "linear"
+        show_sites = self.chk_sites.isChecked()
+        if self._has_sites and not show_sites:
+            from app.engine.io import nosites_path
+            diff_png = nosites_path(diff_png)
 
         result = self.controller.regenerate_run_difference_map(
             output_dir, diff_png, geomorphic=self._uplift_removed(),
-            vmin=vmin, vmax=vmax, scaling=scaling)
+            vmin=vmin, vmax=vmax, scaling=scaling, show_sites=show_sites)
         if result is not False:
             # Reload the image to show updated scale
             self.lbl_image.load(diff_png)

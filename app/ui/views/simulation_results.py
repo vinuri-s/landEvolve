@@ -159,8 +159,8 @@ class SimulationRunView(QWidget):
         # --- Tab 4: Erosion Timeline (Interactive Plotly slider) ---
         self._add_timeline_tab()
 
-        # --- Tab 5: Feature Tracking Map (interactive, only when a feature was tracked) ---
-        self._add_feature_tracking_map_tab()
+        # --- Tab 5: Sites (only when sites were tracked) ---
+        self._add_sites_tab()
 
         # --- Tab 6: Analysis Plots (last) ---
         self._add_analysis_tab()
@@ -232,30 +232,14 @@ class SimulationRunView(QWidget):
 
         self.tabs.addTab(container, SimulationResultsWindowConsts.TAB_TERRAIN_TIMELINE)
 
-    def _add_feature_tracking_map_tab(self):
-        """Adds the interactive tracked-feature erosion/deposition map
-        (Plotly slider), cropped to just the polygon. Only called when a
-        feature was actually tracked, so this tab never appears otherwise."""
-        from PyQt6.QtWebEngineWidgets import QWebEngineView
-        from PyQt6.QtCore import QUrl
-
-        tracker_timeline_html = self.image_paths.get(SimulationResultKeys.TRACKER_TIMELINE_HTML)
-        if not self.simulation_controller.result_file_exists(tracker_timeline_html):
+    def _add_sites_tab(self):
+        """Adds the Sites tab (a table, map and chart per tracked site). Only
+        when sites were tracked, so the tab never appears otherwise."""
+        sites = self.image_paths.get(SimulationResultKeys.SITES)
+        if not isinstance(sites, dict) or not sites.get("sites"):
             return
-
-        container = QWidget()
-        layout = QVBoxLayout(container)
-        layout.setContentsMargins(0, 0, 0, 0)
-
-        # First-effect and max-change are now shown as markers/legend on the
-        # map itself (see generate_feature_tracking_timeline_html), so the
-        # web view is the only thing in this tab and gets the full canvas.
-        web_view = QWebEngineView()
-        web_view.setUrl(QUrl.fromLocalFile(tracker_timeline_html))
-        web_view.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
-        layout.addWidget(web_view)
-
-        self.tabs.addTab(container, SimulationResultsWindowConsts.TAB_FEATURE_TRACKING_MAP)
+        from app.ui.widgets.visualization_tabs.sites_view import SitesView
+        self.tabs.addTab(SitesView(sites), SimulationResultsWindowConsts.TAB_SITES)
 
     def _add_analysis_tab(self):
         """Adds the scientific-analysis gallery tab."""

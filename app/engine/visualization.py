@@ -5,7 +5,7 @@ import os
 
 from app.core.constants import SimulationDefaults
 from app.core.logging.manager import LogManager
-from app.engine.io import is_auto_limit, range_note, symmetric_limit
+from app.engine.io import is_auto_limit, load_site_outlines, range_note, symmetric_limit
 
 logger = LogManager.get_logger("engine")
 
@@ -80,6 +80,10 @@ _CAMERA_FIT_SCRIPT = """
         var ratio = w / h;
         var mag = 1.55 - 0.5 * (ratio - 1);
         mag = Math.max(0.85, Math.min(1.6, mag));
+        // Terrain drawn at true height can be taller than the old fixed box
+        // (height 0.5); step back in proportion so it isn't cut off.
+        var ar = (gd.layout.scene && gd.layout.scene.aspectratio) || {};
+        mag *= Math.max(1, 2 * (ar.z || 0.5));
         Plotly.relayout(gd, {
             'scene.camera.eye': {x: ux * mag, y: uy * mag, z: uz * mag}
         });
@@ -157,6 +161,37 @@ def diagnose_space_regime(z_diff):
 # -----------------------------
 # Read + downsample GeoTIFF
 # -----------------------------
+# Height stretch for the 3D view. Heights are shown at true scale unless the
+# area is flat for its size (relief under a tenth of its longest side, as in
+# a large basin or low terraces); then they are lifted just enough to read
+# the shape, never more than MAX_AUTO_STRETCH, in half steps.
+STRETCH_TARGET_RELIEF_SHARE = 0.10
+# Label of the timeline's one sites button: what a click will do.
+SITES_BTN_HIDE = "Hide sites"
+SITES_BTN_SHOW = "Show sites"
+MAX_AUTO_STRETCH = 3.0
+
+
+def auto_height_stretch(width_m, height_m, relief_m):
+    """The automatic height stretch for an area width_m x height_m with
+    relief_m of relief: 1 (true scale) up to MAX_AUTO_STRETCH."""
+    longest = max(float(width_m), float(height_m))
+    if longest <= 0 or not relief_m or relief_m <= 0:
+        return 1.0
+    wanted = STRETCH_TARGET_RELIEF_SHARE * longest / float(relief_m)
+    return float(min(MAX_AUTO_STRETCH, max(1.0, round(wanted * 2) / 2)))
+
+
+def height_stretch_note(stretch, automatic):
+    """One plain line for the 3D caption saying how heights are shown."""
+    if stretch == 1:
+        text = "Heights shown at true scale"
+    else:
+        text = f"Heights stretched {stretch:g}× so the slopes are easier to see"
+    # The automatic stretch needs no tag; a value passed in by code says so.
+    return text + ("" if automatic else " (chosen setting)")
+
+
 def _distance_axes(n_rows, n_cols, cell_x, cell_y):
     """Plotly axis settings that label a pixel-indexed heatmap/surface in
     metres or km from the south-west corner (row 0 = north edge). Returns
@@ -198,6 +233,50 @@ def read_and_downsample(path, max_dim=400):
     return data
 
 
+def _site_traces_3d(sites, z, full_shape):
+    """The run's sites as lines lying on the 3D terrain `z` (a grid thinned
+    from full_shape), with their numbers just above. One "Sites" legend
+    entry shows or hides them all."""
+    sr, sc = max(1, round(full_shape[0] / z.shape[0])), max(1, round(full_shape[1] / z.shape[1]))
+    relief = float(np.nanmax(z) - np.nanmin(z)) if np.isfinite(z).any() else 0.0
+    lift = 0.004 * relief                     # just above the ground, so it isn't hidden in it
+
+    def ground(xs, ys):
+        cols = np.clip(np.rint(xs).astype(int), 0, z.shape[1] - 1)
+        rows = np.clip(np.rint(ys).astype(int), 0, z.shape[0] - 1)
+        return z[rows, cols] + lift
+
+    traces, first = [], True
+    for site in sites or []:
+        label = f"{site['n']}. {site['name']}"
+        corner = None
+        for xs, ys in site.get("rings") or []:
+            # Points along each edge (about one per cell) so the line follows
+            # the ground instead of cutting straight through hills.
+            px, py = [], []
+            for x0, y0, x1, y1 in zip(xs[:-1], ys[:-1], xs[1:], ys[1:]):
+                n = max(2, int(np.hypot((x1 - x0) / sc, (y1 - y0) / sr)) + 1)
+                px += list(np.linspace(x0, x1, n) / sc)
+                py += list(np.linspace(y0, y1, n) / sr)
+            if not px:
+                continue
+            px, py = np.array(px), np.array(py)
+            traces.append(go.Scatter3d(
+                x=px, y=py, z=ground(px, py), mode="lines",
+                line=dict(color="#111111", width=5), name="Sites", legendgroup="sites",
+                showlegend=first, hoverinfo="text", text=label))
+            first = False
+            corner = (px.max(), py.min()) if corner is None else (max(corner[0], px.max()),
+                                                                   min(corner[1], py.min()))
+        if corner is not None:
+            cx, cy = np.array([corner[0]]), np.array([corner[1]])
+            traces.append(go.Scatter3d(
+                x=cx, y=cy, z=ground(cx, cy) + 6 * lift, mode="text",
+                text=[f"<b>{site['n']}</b>"], textfont=dict(color="#111111", size=14),
+                legendgroup="sites", showlegend=False, hoverinfo="text", hovertext=[label]))
+    return traces
+
+
 # -----------------------------
 # 3D comparison generator
 # -----------------------------
@@ -208,8 +287,13 @@ def generate_3d_comparison_html(
     vmin=None,
     vmax=None,
     force_diff_mode=False,
-    remove_uplift=False
+    remove_uplift=False,
+    height_stretch=None,
 ):
+    """The interactive 3D before/after view. `height_stretch` multiplies
+    heights against the ground distances: None picks it automatically
+    (auto_height_stretch), 1 is true scale. The ground keeps its real
+    proportions."""
 
     try:
         z_input = read_and_downsample(input_tiff)
@@ -317,6 +401,22 @@ def generate_3d_comparison_html(
         # -----------------------------
         fig = go.Figure(data=[trace_final, trace_input, trace_diff])
 
+        # The user's sites (if the run had any), on every view.
+        site_traces = []
+        sites = load_site_outlines(os.path.dirname(output_tiff))
+        if sites:
+            try:
+                with rasterio.open(output_tiff) as _src:
+                    full_shape = (_src.height, _src.width)
+                site_traces = _site_traces_3d(sites, z_final, full_shape)
+            except (OSError, rasterio.errors.RasterioError, ValueError) as e:
+                logger.warning(f"3D view: drawing without the sites ({e}).")
+        # Only on the Difference Map, where the change around them shows.
+        for t in site_traces:
+            t.visible = is_diff_mode
+            fig.add_trace(t)
+        n_sites = len(site_traces)
+
         # Real-world distance axes (m / km) when the GeoTIFF is in metres;
         # read_and_downsample may have thinned the grid, so scale the cell
         # size by the same stride.
@@ -324,6 +424,24 @@ def generate_3d_comparison_html(
         _x3d = dict(title='Easting (grid columns)')
         _y3d = dict(title='Northing (grid rows)', autorange='reversed')
         _cs = cell_size_from_tif(output_tiff)
+        # Real proportions: the longer side is 1, the other and the height
+        # in the same units (heights times the stretch). Without a cell size
+        # in metres, fall back to the old fixed box.
+        aspect = dict(x=1, y=1, z=0.5)
+        stretch_used, stretch_auto = None, height_stretch is None
+        if _cs and z_axis_range:
+            try:
+                with rasterio.open(output_tiff) as _src:
+                    _w_m, _h_m = _src.width * float(_cs[0]), _src.height * float(_cs[1])
+                _relief = z_axis_range[1] - z_axis_range[0]
+                stretch_used = (auto_height_stretch(_w_m, _h_m, _relief) if stretch_auto
+                                else float(height_stretch))
+                _long = max(_w_m, _h_m)
+                aspect = dict(x=_w_m / _long, y=_h_m / _long,
+                              z=_relief * stretch_used / _long)
+            except (OSError, rasterio.errors.RasterioError, ValueError, ZeroDivisionError) as e:
+                logger.warning(f"3D view: keeping the fixed box shape ({e}).")
+                stretch_used = None
         if _cs:
             try:
                 with rasterio.open(output_tiff) as _src:
@@ -357,11 +475,18 @@ def generate_3d_comparison_html(
             "in":   "Terrain at the start of the run — colour shows ground height (m)",
             "diff": _diff_caption,
         }
+        if stretch_used is not None:
+            _note = height_stretch_note(stretch_used, stretch_auto)
+            _caps = {k: v + "<br>" + _note for k, v in _caps.items()}
         def _title_html(cap):
             return ("<b>3D Terrain</b><br>"
                     "<span style='font-size:13px;color:gray'>" + cap + "</span>")
 
         fig.update_layout(
+            # Only the sites have a legend entry: click it to hide them.
+            showlegend=bool(site_traces) and is_diff_mode,
+            legend=dict(x=0.99, xanchor="right", y=0.99, bgcolor="rgba(255,255,255,0.8)",
+                        title=dict(text="Click to show/hide")),
             title=dict(text=_title_html(_caps["diff"] if is_diff_mode else _caps["out"]),
                        x=0.5, xanchor="center", y=0.97, yanchor="top"),
             autosize=True,
@@ -380,7 +505,7 @@ def generate_3d_comparison_html(
                 # actually take effect -- without it Plotly silently falls
                 # back to 'auto' and computes its own (looser) framing.
                 aspectmode='manual',
-                aspectratio=dict(x=1, y=1, z=0.5),
+                aspectratio=aspect,
                 # Initial/fallback camera; _CAMERA_FIT_SCRIPT below overrides
                 # this immediately on load (and again on resize) based on
                 # the *actual* container size, so this value only matters
@@ -392,18 +517,19 @@ def generate_3d_comparison_html(
                     type="buttons",
                     direction="left",
                     buttons=[
-                        dict(args=[{"visible": [False, True, False]},
-                                   {"title.text": _title_html(_caps["in"])}],
+                        dict(args=[{"visible": [False, True, False] + [False] * n_sites},
+                                   {"title.text": _title_html(_caps["in"]), "showlegend": False}],
                              label="Input Elevation",
                              method="update"),
 
-                        dict(args=[{"visible": [True, False, False]},
-                                   {"title.text": _title_html(_caps["out"])}],
+                        dict(args=[{"visible": [True, False, False] + [False] * n_sites},
+                                   {"title.text": _title_html(_caps["out"]), "showlegend": False}],
                              label="Output Elevation",
                              method="update"),
 
-                        dict(args=[{"visible": [False, False, True]},
-                                   {"title.text": _title_html(_caps["diff"])}],
+                        dict(args=[{"visible": [False, False, True] + [True] * n_sites},
+                                   {"title.text": _title_html(_caps["diff"]),
+                                    "showlegend": bool(n_sites)}],
                              label="Difference Map",
                              method="update")
                     ],
@@ -468,7 +594,7 @@ def _hillshade_data_uri(elevation, shape, target_shape):
 
 def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
                                     vmin=None, vmax=None, max_dim=400, elevation=None,
-                                    cell_size=None):
+                                    cell_size=None, sites=None):
     """Build an interactive, scrubbable heatmap animation of cumulative
     erosion/deposition over simulation time.
 
@@ -562,6 +688,32 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
             frames.append(go.Frame(**frame_kwargs))
 
         fig = go.Figure(data=[heatmap(frames_data[0])], frames=frames)
+        # The user's sites (outline + number) on every frame: the frames only
+        # replace the heatmap (trace 0), so these stay put. Site outlines are
+        # in full-grid pixels; the frames are thinned by sr/sc.
+        # Neutral black with a white edge (as on the 2D maps); a button
+        # below shows or hides them all.
+        site_traces = []
+        for site in sites or []:
+            rings = site.get("rings") or []
+            label = f"{site['n']}. {site['name']}"
+            for xs, ys in rings:
+                for colour, width in (("white", 4), ("#111111", 1.8)):
+                    fig.add_trace(go.Scatter(
+                        x=[x / sc for x in xs], y=[y / sr for y in ys], mode="lines",
+                        line=dict(color=colour, width=width), hoverinfo="text",
+                        text=label, showlegend=False))
+                    site_traces.append(len(fig.data) - 1)
+            if rings:
+                # The number badge: a point just outside the site's corner.
+                fig.add_trace(go.Scatter(
+                    x=[max(max(r[0]) for r in rings) / sc + 3],
+                    y=[min(min(r[1]) for r in rings) / sr - 3],
+                    mode="markers+text", text=[f"<b>{site['n']}</b>"], hovertext=[label],
+                    hoverinfo="text", textfont=dict(color="white", size=10),
+                    marker=dict(size=17, color="#111111", line=dict(color="white", width=1)),
+                    showlegend=False))
+                site_traces.append(len(fig.data) - 1)
 
         slider_steps = [
             dict(
@@ -585,8 +737,11 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
                                     area="map by the end of the run")
                        + "</span>"),
             autosize=True,
-            yaxis=dict(autorange="reversed", scaleanchor="x", constrain="domain", **_ya),
-            xaxis=dict(constrain="domain", **_xa),
+            # Fixed to the map's own extent, so a site on the edge can't
+            # stretch the plot past it.
+            yaxis=dict(range=[frames_data[0].shape[0] - 0.5, -0.5], scaleanchor="x",
+                       constrain="domain", **_ya),
+            xaxis=dict(range=[-0.5, frames_data[0].shape[1] - 0.5], constrain="domain", **_xa),
             # Initial/fallback background; each frame's own layout (set
             # above) overrides this with that frame's own hillshade as the
             # slider/play moves through the animation.
@@ -608,7 +763,19 @@ def generate_sediment_timeline_html(snapshots, times, shape, output_html_path,
                                             frame=dict(duration=0, redraw=False),
                                             transition=dict(duration=0))]),
                 ],
-            )],
+            )] + ([dict(
+                # One button at the top right that hides / shows the sites;
+                # its label always says what a click will do.
+                type="buttons", direction="down", showactive=False,
+                x=1.0, y=1.0, xanchor="right", yanchor="top",
+                buttons=[dict(label=SITES_BTN_HIDE, method="update",
+                              args=[{"visible": False},
+                                    {"updatemenus[1].buttons[0].label": SITES_BTN_SHOW},
+                                    site_traces],
+                              args2=[{"visible": True},
+                                     {"updatemenus[1].buttons[0].label": SITES_BTN_HIDE},
+                                     site_traces])],
+            )] if site_traces else []),
             # Slider shifted right of the buttons so they don't overlap.
             sliders=[dict(
                 active=0,
@@ -795,216 +962,6 @@ def generate_terrain_timeline_html(snapshots, times, shape, output_html_path, ma
 # -----------------------------
 # Feature-tracking timeline animation (Plotly slider)
 # -----------------------------
-def generate_feature_tracking_timeline_html(snapshots, times, shape, mask, output_html_path,
-                                             first_effect=None, elevation=None, pad=6):
-    """Build an interactive, scrubbable heatmap animation of the tracked
-    feature's erosion/deposition, cropped to just its polygon (plus a little
-    surrounding context) so the change is legible at native scale instead of
-    being a few pixels lost in the full-grid sediment timeline.
-
-    snapshots: list of 1D/2D arrays = (elevation_at_step - initial_elevation),
-        same as generate_sediment_timeline_html's `snapshots`.
-    times:     list of simulation times matching each snapshot.
-    mask:      flattened boolean array (same length as a flattened `shape`
-        array) marking which cells belong to the tracked feature
-        (FeatureTracker.mask). Cells inside the crop but outside the mask are
-        left blank (NaN) each frame so only the tracked polygon is colored,
-        with the surrounding terrain visible as plain hillshade context.
-    first_effect: optional dict from FeatureTracker.compute_first_effect();
-        when detected, the frame nearest that time is opened by default and
-        later frame titles are marked "(change detected)".
-    elevation: optional list of elevation arrays (one per snapshot, same
-        order), used for the per-frame hillshade backdrop.
-    pad: rows/cols of surrounding context to include around the feature's
-        bounding box.
-    Returns True on success, or False on failure.
-    """
-    try:
-        if not snapshots or not times or len(snapshots) != len(times):
-            logger.warning("Feature timeline: no snapshots to render.")
-            return False
-        if mask is None:
-            logger.warning("Feature timeline: no mask to crop to.")
-            return False
-
-        mask2d = np.asarray(mask, dtype=bool).reshape(shape)
-        rows, cols = np.where(mask2d)
-        if rows.size == 0:
-            logger.warning("Feature timeline: mask is empty.")
-            return False
-
-        r0 = max(0, int(rows.min()) - pad)
-        r1 = min(shape[0], int(rows.max()) + pad + 1)
-        c0 = max(0, int(cols.min()) - pad)
-        c1 = min(shape[1], int(cols.max()) + pad + 1)
-
-        mask_crop = mask2d[r0:r1, c0:c1]
-
-        if elevation is not None and len(elevation) != len(snapshots):
-            logger.warning("Feature timeline: elevation snapshots length mismatch, skipping hillshade.")
-            elevation = None
-
-        frames_data = []
-        for snap in snapshots:
-            arr = np.asarray(snap, dtype=float).reshape(shape)[r0:r1, c0:c1].copy()
-            arr[~mask_crop] = np.nan
-            frames_data.append(arr)
-
-        # Symmetric scale from the feature's own final change (not diluted by
-        # the rest of the grid, so small features still show visible colour),
-        # used for every frame: the same rule as the sediment timeline.
-        scale = symmetric_limit(frames_data[-1])
-        cmin, cmax = -scale, scale
-
-        target_shape = mask_crop.shape
-        nrows, ncols = target_shape
-
-        hillshade_uris = None
-        if elevation is not None:
-            try:
-                hillshade_uris = [
-                    _hillshade_data_uri(np.asarray(elev, dtype=float).reshape(shape)[r0:r1, c0:c1],
-                                        target_shape, target_shape)
-                    for elev in elevation
-                ]
-            except Exception as e:  # the timeline still works without a backdrop
-                logger.warning(f"Feature timeline hillshade skipped: {e}")
-                hillshade_uris = None
-
-        heatmap_opacity = 0.75 if hillshade_uris else 1.0
-
-        # Mark the *first* crossing of the threshold and the *biggest* change
-        # reached, restricted to the tracked feature -- same detection logic
-        # and marker convention (cyan circle / gold star) as the whole-grid
-        # "Onset and Peak of Landscape Change" analysis plot, just scoped to
-        # this feature's mask instead of the full DEM.
-        from app.engine.science_plots import _detect_change_events
-        default_threshold = SimulationDefaults.FIRST_EFFECT_THRESHOLD
-        threshold = (float(first_effect.get("threshold", default_threshold))
-                     if first_effect else default_threshold)
-        first_ev, biggest_ev = _detect_change_events(snapshots, times, shape, threshold,
-                                                     mask=mask2d)
-
-        marker_traces = []
-        if first_ev is not None:
-            marker_traces.append(go.Scatter(
-                x=[first_ev["col"] - c0], y=[first_ev["row"] - r0],
-                mode="markers", name=f"First change (t={first_ev['time']:.0f} yr, {first_ev['value']:+.3f} m)",
-                marker=dict(symbol="circle-open", size=16, color="#00b8d4", line=dict(width=3)),
-                hoverinfo="name",
-            ))
-        if biggest_ev is not None:
-            marker_traces.append(go.Scatter(
-                x=[biggest_ev["col"] - c0], y=[biggest_ev["row"] - r0],
-                mode="markers", name=f"Biggest change (t={biggest_ev['time']:.0f} yr, {biggest_ev['value']:+.3f} m)",
-                marker=dict(symbol="star", size=16, color="#ffd400", line=dict(color="#1a1a1a", width=1.5)),
-                hoverinfo="name",
-            ))
-
-        def heatmap(z):
-            return go.Heatmap(
-                z=z,
-                zmin=cmin,
-                zmax=cmax,
-                colorscale='RdBu',
-                zsmooth='best',
-                colorbar=dict(title='Change (m)'),
-                opacity=heatmap_opacity,
-                hovertemplate='col %{x}<br>row %{y}<br>Δ %{z:.3f} m<extra></extra>',
-            )
-
-        def bg_image(uri):
-            return dict(
-                source=uri,
-                xref="x", yref="y",
-                x=-0.5, y=-0.5,
-                sizex=ncols, sizey=nrows,
-                xanchor="left", yanchor="top",
-                sizing="stretch",
-                layer="below",
-            )
-
-        detected = bool(first_effect and first_effect.get("detected"))
-        fe_time = first_effect.get("time") if detected else None
-
-        frames = []
-        for i in range(len(frames_data)):
-            frame_kwargs = dict(data=[heatmap(frames_data[i])], name=f"{i}")
-            if hillshade_uris:
-                frame_kwargs["layout"] = go.Layout(images=[bg_image(hillshade_uris[i])])
-            frames.append(go.Frame(**frame_kwargs))
-
-        # Open on the frame nearest the first-effect time (if detected) so the
-        # tab lands on the interesting moment instead of the blank t=0 frame.
-        default_idx = 0
-        if detected:
-            default_idx = min(range(len(times)), key=lambda i: abs(times[i] - fe_time))
-
-        fig = go.Figure(data=[heatmap(frames_data[default_idx])] + marker_traces, frames=frames)
-
-        slider_steps = [
-            dict(
-                method="animate",
-                args=[[f"{i}"],
-                      dict(mode="immediate",
-                           frame=dict(duration=0, redraw=True),
-                           transition=dict(duration=0))],
-                label=f"{times[i]:.0f}",
-            )
-            for i in range(len(frames_data))
-        ]
-
-        fig.update_layout(
-            title=dict(text="<span style='font-size:13px;color:gray'>"
-                       + range_note(scale, area="feature by the end of the run")
-                       + "</span>", x=0.5, xanchor="center", y=0.98, yanchor="top"),
-            autosize=True,
-            yaxis=dict(autorange="reversed", scaleanchor="x",
-                       constrain="domain", title="Northing (rows)"),
-            xaxis=dict(constrain="domain", title="Easting (columns)"),
-            images=[bg_image(hillshade_uris[default_idx])] if hillshade_uris else [],
-            legend=dict(orientation="h", x=0, y=1.05, xanchor="left", yanchor="bottom"),
-            updatemenus=[dict(
-                type="buttons",
-                direction="left",
-                x=0.0, y=-0.02, xanchor="left", yanchor="top",
-                pad=dict(t=5, r=10),
-                buttons=[
-                    dict(label="▶ Play", method="animate",
-                         args=[None, dict(frame=dict(duration=300, redraw=True),
-                                          fromcurrent=True,
-                                          transition=dict(duration=0))]),
-                    dict(label="⏸ Pause", method="animate",
-                         args=[[None], dict(mode="immediate",
-                                            frame=dict(duration=0, redraw=False),
-                                            transition=dict(duration=0))]),
-                ],
-            )],
-            sliders=[dict(
-                active=default_idx,
-                x=0.15, len=0.85,
-                currentvalue=dict(prefix="Time: "),
-                pad=dict(t=50),
-                steps=slider_steps,
-            )],
-            margin=dict(l=65, r=50, b=65, t=80),
-        )
-
-        fig.write_html(
-            output_html_path,
-            full_html=True,
-            config={"responsive": True},
-            default_width="100%",
-            default_height="100%",
-            post_script=_RESPONSIVE_FILL_SCRIPT,
-        )
-        return True
-
-    except Exception as e:
-        logger.error(f"Error generating feature tracking timeline: {e}", exc_info=True)
-        return False
-
-
 # -----------------------------
 # 2D difference map
 # -----------------------------
@@ -1021,7 +978,8 @@ def _difference_caption(diff_tif_path):
     return "Difference Map", DIFF_SUBTITLE
 
 
-def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax=None, scaling="linear"):
+def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax=None,
+                                 scaling="linear", show_sites=True):
     """Redraw a difference map PNG from its GeoTIFF with a new colour scale
     (vmin/vmax; None = automatic, same rule as the run) or scaling mode.
     Returns the colour-scale half-width used, or False on failure."""
@@ -1067,6 +1025,7 @@ def regenerate_2d_difference_map(diff_tif_path, output_png_path, vmin=None, vmax
             hillshade_elev=hillshade_elev,
             subtitle=subtitle,
             cell_size=cell_size_from_tif(diff_tif_path),
+            sites=load_site_outlines(os.path.dirname(diff_tif_path)) if show_sites else None,
         )
 
     except Exception as e:

@@ -12,27 +12,33 @@ def test_boundary_mode_uses_the_setup_screen_words():
     assert "Water Leaves Through: Every edge" in details({Keys.BOUNDARY_MODE: BoundaryModes.OPEN})
 
 
-def test_feature_tracking_off():
+def test_sites_off():
     text = details({Keys.TRACK_FEATURE: False})
-    assert "=== Feature Tracking ===\nOff" in text
+    assert "=== Site Impact ===\nOff" in text
 
 
-def test_feature_tracking_on_with_first_effect():
-    params = {Keys.TRACK_FEATURE: True, Keys.FEATURE_SHAPEFILE: "C:/data/river.shp",
+def site(name, status, first, low=-0.3, high=0.0, area=40.0):
+    return {"site": name, "status": status, "first_affected_years": first,
+            "max_lowered_m": low, "max_raised_m": high, "area_changed_pct": area}
+
+
+def test_sites_with_a_threshold_and_results():
+    params = {Keys.TRACK_FEATURE: True, Keys.FEATURE_SHAPEFILE: "C:/data/sites.kml",
               Keys.FIRST_EFFECT_THRESHOLD: 0.5}
-    text = details(params, {"tracker_first_effect": {"detected": True, "time": 120.0,
-                                                     "threshold": 0.5, "max_observed": 2.0}})
-    assert "Feature Shapefile: river.shp" in text
-    assert "First-Effect Threshold: 0.5 m" in text
-    assert "First Affected: about 120 years into the run" in text
+    text = details(params, {"sites": {"sites": [site("Pa site", "Major change", 120.0),
+                                                site("Hut", "Stable", None, low=-0.02, area=0)],
+                                      "skipped": ["Far away"]}})
+    assert "Sites File: sites.kml" in text
+    assert "Change That Counts: 0.5 m" in text
+    assert ("Pa site: Major change; first affected after about 120 years; deepest lowering "
+            "-0.300 m, highest raising 0.000 m; 40% of the site changed") in text
+    assert "Hut: Stable; first affected not within the run" in text
+    assert "Not tracked (outside the DEM's data): Far away" in text
 
 
-def test_feature_never_affected():
-    params = {Keys.TRACK_FEATURE: True, Keys.FEATURE_SHAPEFILE: "river.shp",
-              Keys.FIRST_EFFECT_THRESHOLD: 0.5}
-    text = details(params, {"tracker_first_effect": {"detected": False, "threshold": 0.5,
-                                                     "max_observed": 0.02}})
-    assert "First Affected: never (largest change 0.02 m)" in text
+def test_sites_with_the_automatic_threshold():
+    text = details({Keys.TRACK_FEATURE: True, Keys.FEATURE_SHAPEFILE: "sites.csv"})
+    assert "Change That Counts: 0.1 m (automatic)" in text
 
 
 def test_log_file_holds_the_same_settings(tmp_path):
@@ -40,7 +46,7 @@ def test_log_file_holds_the_same_settings(tmp_path):
     assert SimulationLogger.save_log_file({"output_dir": str(tmp_path)}, params, {}, [])
     text = (tmp_path / "simulation_details.txt").read_text(encoding="utf-8")
     assert "Water Leaves Through: Every edge" in text
-    assert "=== Feature Tracking ===" in text
+    assert "=== Site Impact ===" in text
 
 
 def test_input_dem_section_has_path_cell_size_crs_and_area():
